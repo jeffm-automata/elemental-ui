@@ -63,6 +63,7 @@ elemental3:
     ready: Ready
     provisioning: Provisioning
     upgrading: Upgrading
+    configuring: Applying chart values
     error: Error
     deleting: Deleting
   endpoint:
@@ -214,8 +215,9 @@ elemental3:
   snapshots:
     title: Snapshots
     schedule: 'Schedule:'
-    scheduleDefault: '{cron} (cron, node time), {retention} kept per node. RKE2 defaults; nothing is configured.'
-    scheduleStated: '{cron} (cron, node time), {retention} kept per node.'
+    scheduleDefault: '{cron} (cron, node time), the newest {retention} scheduled snapshots kept. RKE2 defaults; nothing is configured.'
+    scheduleStated: '{cron} (cron, node time), the newest {retention} scheduled snapshots kept.'
+    retentionNote: 'Kept: every control plane node keeps this many of its own scheduled snapshots as files. In an S3 bucket this many scheduled snapshots are kept in all, whichever node took them (seen with one control plane node whose machine was replaced; not tried with three). Snapshots taken with Snapshot now are never removed by this: delete them in the list.'
     scheduleOff: 'automatic snapshots are switched off.'
     scheduleEdit: Change schedule
     scheduleApply: Replace control plane machines with this schedule
@@ -234,6 +236,16 @@ elemental3:
       accessKey: Access key
       secretKey: Secret key
       skipTlsVerify: Do not verify the certificate of the endpoint
+      ca: 'CA certificate of the endpoint (PEM, optional: for an endpoint whose certificate no public authority signed)'
+      caReplace: 'CA certificate of the endpoint (PEM): one is set; paste another to replace it'
+      caRemove: 'Remove the CA certificate (Secret {secret})'
+      caNote: 'The certificate is written to a Secret of its own (key ca.pem) in the namespace of the cluster, which the RKE2 provider reads; this page cannot show it again. It can change without the keys being typed again.'
+      caInvalid:
+        notPem: 'Not a PEM certificate: paste one or more blocks from -----BEGIN CERTIFICATE----- to -----END CERTIFICATE-----, and nothing else.'
+        notVerified: 'A CA certificate has no effect while the certificate of the endpoint is not verified: untick the box above, or remove the certificate.'
+      verified: certificate verified
+      verifiedCa: certificate verified against your CA certificate
+      notVerified: certificate NOT verified
       note: 'The keys are written to a Secret in the namespace of the cluster on the management cluster, which the RKE2 provider reads; this page cannot show them again. Changing the target needs both keys again.'
     now: Snapshot now
     nowFailed: 'Starting the snapshot failed: {error}'
@@ -241,6 +253,13 @@ elemental3:
       running: 'Snapshot job {name} is running.'
       done: 'Snapshot job {name} finished.'
       failed: 'Snapshot job {name} failed. Its pod log in kube-system says why.'
+    delete: Delete
+    deleting: 'being deleted…'
+    deleteConfirmBoth: 'Delete this snapshot: its file on node {node} and its object in the S3 bucket?'
+    deleteConfirmNode: 'Delete this snapshot: its file on node {node}?'
+    deleteConfirmS3: 'Delete this snapshot: its object in the S3 bucket?'
+    deleteFailed: 'Starting the deletion of snapshot {name} failed: {error}'
+    deleteJobFailed: 'The delete job failed; its pod log in kube-system says why.'
     name: Snapshot
     node: Node
     created: Taken
@@ -251,7 +270,54 @@ elemental3:
     notReady: Not ready
     none: No snapshots yet.
     notImported: 'Snapshots are read from the cluster itself, through Rancher. They appear when Rancher has imported the cluster.'
-    note: 'Snapshots RKE2 has recorded in the cluster (etcdsnapshotfiles.k3s.cattle.io). Snapshot now runs one Job in kube-system that calls rke2 etcd-snapshot save on a control plane node. Restoring a snapshot is not offered here.'
+    note: 'Snapshots RKE2 has recorded in the cluster (etcdsnapshotfiles.k3s.cattle.io). Snapshot now runs one Job in kube-system that calls rke2 etcd-snapshot save on a control plane node; Delete, offered for snapshots taken with Snapshot now, runs one that calls rke2 etcd-snapshot delete. Restoring a snapshot is not offered here.'
+  components:
+    title: Chart values
+    chart: Chart
+    version: Version
+    namespace: Namespace
+    custom: Your values
+    noCustom: none
+    noEffective: 'none: the chart runs with its own defaults'
+    fromSecret: 'More values come from Secret {secret} in kube-system (set outside this page; kept as they are).'
+    edit: Edit values
+    yours: 'Your values for {chart} (YAML, as in a values file). They are put on top of the values of the release; an empty field removes them.'
+    review: Review change
+    back: Back to the values
+    apply: Apply to the cluster
+    showEffective: Show the values in effect
+    hideEffective: Hide the values in effect
+    effectiveNote: 'What the chart is installed with now, beyond its own defaults: the values of the release with yours on top.'
+    editNote: 'Checked here: that the text is YAML with keys at the top. Whether the chart accepts the values is decided by the chart when the Lifecycle Manager upgrades it; a refusal is shown on this tab and the values can be corrected.'
+    reviewTitle: 'Your values for {chart}: lines with - are removed, lines with + are added'
+    reviewWhat: 'Apply writes these values to the Release of the cluster. The Lifecycle Manager then upgrades chart {chart} (version {version} stays) with them. No node is restarted, and no other chart is touched.'
+    reviewRemove: 'Apply removes your values from the Release of the cluster. The Lifecycle Manager then upgrades chart {chart} (version {version} stays) to the values of the release alone. No node is restarted, and no other chart is touched.'
+    refused: 'The cluster does not accept this change: {error}'
+    applyFailed: 'Changing the chart values failed: {error}'
+    progressTitle: 'Chart values on release {version}'
+    lifecycleManager: 'This is the chart of the Lifecycle Manager itself, which applies these changes. Values that stop it from starting cannot be corrected from this page.'
+    invalid:
+      yaml: 'Not YAML: {detail}'
+      notMap: 'Values are keys with their values, as in a values file (for example replicaCount: 2), not a list or a single value.'
+      tooLarge: 'Too long: at most 100,000 characters.'
+    blocked:
+      noRelease: 'Chart values can be changed here once the cluster has been upgraded through this page: until then the cluster has no Release object, and creating one would start an upgrade that visits every node.'
+      neverApplied: 'The first upgrade of this cluster has not finished. Chart values can be changed when it has.'
+      upgradeRunning: 'Not while release {version} is being applied, or after its upgrade has failed. Chart values can be changed when the release is applied.'
+    state:
+      pending: Pending
+      inProgress: In progress
+      failed: Failed
+      applied: Applied
+    change:
+      pending: 'The last change of chart values is waiting for the Lifecycle Manager.'
+      inProgress: 'The Lifecycle Manager is upgrading the chart with the new values. No node is restarted.'
+      failed: 'The last change of chart values failed. The chart keeps running with the values of before; edit the values to correct them.'
+      applied: 'The last change of chart values is applied.'
+    loading: 'Reading the charts…'
+    none: 'No chart of the release is managed by the Lifecycle Manager on this cluster yet. That is so until the cluster has been upgraded once.'
+    notImported: 'Charts are read from the cluster itself, through Rancher. They appear when Rancher has imported the cluster.'
+    note: 'The charts of the Elemental release that are installed on this cluster and upgraded by the Lifecycle Manager (HelmChart objects in kube-system). Your values are part of the Release object of the cluster (spec.componentConfiguration) and stay with it through upgrades. Needs a Lifecycle Manager that takes other values without a new release version (0.3.1-e3p.5 or later of the carried build).'
   machines:
     title: Machines
     name: Machine

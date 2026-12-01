@@ -24,8 +24,12 @@ import {
   DEFAULT_UNHEALTHY_MINUTES, MHC_API, SNAPSHOT_FILES_PATH, SNAPSHOT_JOB_LABEL, SNAPSHOT_JOB_NAMESPACE,
   healthCheck, healthCheckFor, healthCheckSummary, lastRotation, oldestCertificates, parseLabels, poolBootstrapPatch, poolLabels,
   relabelledBootstrapTemplate, rotatePatches, rotationProgress, rotationStamp, sameLabels, schedulePatch, sizeText,
-  invalidS3, s3Secret, sameS3, snapshotJob, snapshotJobState, snapshotRows, snapshotSchedule, validCron, validMinutes, validRetention
+  invalidS3, s3Secret, sameS3, snapshotJob, snapshotJobState, snapshotRows, snapshotSchedule, validCron, validMinutes, validRetention,
+  SNAPSHOT_DELETE_LABEL, onDemandSnapshots, pemCertificates, s3CaSecret, snapshotDeleteJob, snapshotDeletes
 } from '../lib/manage';
+import {
+  HELM_CHARTS_PATH, componentChange, componentConfigPatch, componentRows, componentsOnly, configureBlock, diffLines, parseValues, sameValues, valuesText
+} from '../lib/components';
 import { LIST_ROUTE, BLANK_CLUSTER } from '../product';
 
 const MGMT_API = '/k8s/clusters/local';
@@ -45,8 +49,8 @@ function httpStatus(e) {
  * It writes only on a click, and only objects a user could apply with kubectl: the replica count of a
  * pool, the deletion of a worker Machine, new machine and bootstrap templates with the pool's reference
  * to them, the pool's MachineHealthCheck, the rotation request and the snapshot schedule on the pool
- * objects, the cluster's one Release, a snapshot Job, and the deletion of the Cluster. Everything else
- * is done by the controllers. Kubeconfig, members and projects are Rancher's own functions.
+ * objects, the cluster's one Release (for an upgrade, and for the values of its charts), a Job that takes
+ * or deletes a snapshot, and the deletion of the Cluster. Everything else is done by the controllers. Kubeconfig, members and projects are Rancher's own functions.
  */
 export default {
   name: 'Elemental3ClusterDetail',
@@ -101,23 +105,36 @@ export default {
       snapshotJobs:    [],
       editingSchedule: false,
       scheduleTo:      {
-        cron: '', retention: 0, s3: false, endpoint: '', bucket: '', folder: '', region: '', skipTlsVerify: false, accessKey: '', secretKey: ''
+        cron: '', retention: 0, s3: false, endpoint: '', bucket: '', folder: '', region: '', skipTlsVerify: false, accessKey: '', secretKey: '', caPem: '', removeCa: false
       },
+      // Jobs of this page that delete a snapshot, and the snapshot whose deletion waits for confirmation
+      snapshotDeleteJobs:    [],
+      confirmSnapshotDelete: '',
+      // HelmChart objects of the workload cluster; null: not read yet or not readable
+      helmCharts:            null,
+      helmChartsError:       '',
+      helmChartsRead:        0,
+      // Chart whose values are being edited, the text in the form, and the step: 'edit' or 'review'
+      valuesChart:           '',
+      valuesText:            '',
+      valuesStep:            'edit',
+      valuesDryRun:          '',
+      valuesEffective:       false,
       // Pool key whose machine size is being edited, and the values in the form
-      resizing:       '',
-      resizeTo:       { cpu: 0, memory: 0 },
+      resizing:              '',
+      resizeTo:              { cpu: 0, memory: 0 },
       // Workload cluster, through Rancher's cluster proxy
-      nodes:          null,
-      release:        null,
-      releaseError:   '',
-      releaseDenied:  '',
-      knownReleases:  [],
+      nodes:                 null,
+      release:               null,
+      releaseError:          '',
+      releaseDenied:         '',
+      knownReleases:         [],
       /** Where the picker's list comes from: the release catalog, or what the page knew before it existed */
-      releasesFrom:   'fallback',
-      catalogState:   'absent',
-      staleSources:   [],
+      releasesFrom:          'fallback',
+      catalogState:          'absent',
+      staleSources:          [],
       // What says whether Rancher's changes after the import are finished (lib/release.ts, upgradeReadiness)
-      readinessFacts: {
+      readinessFacts:        {
         wantedChart: undefined, app: undefined, deployment: undefined, plans: undefined
       },
       readinessRead:    0,
@@ -219,7 +236,12 @@ export default {
       const s = clusterState(this.objects);
 
       // An upgrade restarts the control plane, and Rancher loses the cluster for minutes: that is not provisioning
-      return this.upgradeRunning && s !== 'deleting' ? 'upgrading' : s;
+      if (this.upgradeRunning && s !== 'deleting') {
+        // A change of chart values restarts no node: it is not an upgrade
+        return this.configuring ? 'configuring' : 'upgrading';
+      }
+
+      return s;
     },
 
     /** An upgrade runs and Rancher cannot reach the cluster right now (a control plane node is restarting) */
@@ -397,11 +419,42 @@ export default {
     scheduleChanged() {
       const retention = Number(this.scheduleTo.retention);
 
-      if (!validCron(this.scheduleTo.cron) || !validRetention(retention) || this.s3Invalid.length) {
+      if (!validCron(this.scheduleTo.cron) || !validRetention(retention) || this.s3Invalid.length || this.caInvalid) {
         return false;
       }
 
-      return this.scheduleTo.cron.trim() !== this.schedule.cron || retention !== this.schedule.retention || !this.schedule.stated || this.s3Changes;
+      return this.scheduleTo.cron.trim() !== this.schedule.cron || retention !== this.schedule.retention || !this.schedule.stated || this.s3Changes || this.caChanges;
+    },
+
+    /** Snapshots taken on request, by name: these can be deleted from the page */
+    deletableSnapshots() {
+      return onDemandSnapshots(this.snapshotList).reduce((acc, sn) => ({ ...acc, [sn.name]: sn }), {});
+    },
+
+    /** State of the delete Jobs of this page by snapshot name */
+    snapshotDeleteStates() {
+      return snapshotDeletes(this.snapshotDeleteJobs);
+    },
+
+    /** The CA certificate as typed, and why it cannot be used ('' when it can, or when none is typed) */
+    caTyped() {
+      return `${ this.scheduleTo.caPem || '' }`.trim();
+    },
+
+    caInvalid() {
+      if (!this.scheduleTo.s3 || !this.caTyped) {
+        return '';
+      }
+      if (!pemCertificates(this.caTyped)) {
+        return 'notPem';
+      }
+
+      return this.scheduleTo.skipTlsVerify ? 'notVerified' : '';
+    },
+
+    /** True when the CA certificate of the endpoint changes: a new one is typed, or the current one is removed */
+    caChanges() {
+      return !!this.scheduleTo.s3 && (!!this.caTyped || (!!this.scheduleTo.removeCa && !!this.schedule.s3CaSecret));
     },
 
     /** The newest snapshot Job of this page, with its state */
@@ -409,6 +462,46 @@ export default {
       const jobs = [...this.snapshotJobs].sort((a, b) => `${ b.metadata?.creationTimestamp }`.localeCompare(`${ a.metadata?.creationTimestamp }`));
 
       return jobs.length ? { name: jobs[0].metadata.name, state: snapshotJobState(jobs[0]) } : null;
+    },
+
+    // ---- Values of the charts of the release ----
+
+    componentList() {
+      return componentRows(this.helmCharts, this.release).map((c) => ({
+        ...c, customText: valuesText(c.custom), effectiveText: valuesText(c.effective), customKeys: c.custom ? Object.keys(c.custom).length : 0
+      }));
+    },
+
+    /** Why values cannot be changed now: '' when they can */
+    configureBlock() {
+      return configureBlock(this.release);
+    },
+
+    /** The last change of chart values: its state and what the Lifecycle Manager says about it */
+    componentChange() {
+      return componentChange(this.release);
+    },
+
+    /** The Lifecycle Manager is applying a change of chart values and nothing else */
+    configuring() {
+      return this.upgradeRunning && componentsOnly(this.release);
+    },
+
+    editedComponent() {
+      return this.componentList.find((c) => c.chart === this.valuesChart) || null;
+    },
+
+    typedValues() {
+      return parseValues(this.valuesText);
+    },
+
+    valuesChanged() {
+      return !!this.editedComponent && !this.typedValues.error && !sameValues(this.typedValues.values, this.editedComponent.custom);
+    },
+
+    /** What the review step shows: the user's values of the chart before and after, line by line */
+    valuesDiff() {
+      return this.editedComponent && !this.typedValues.error ? diffLines(this.editedComponent.customText, valuesText(this.typedValues.values)) : [];
     },
 
     endpoint() {
@@ -732,9 +825,13 @@ export default {
           this.releaseError = errorText(e);
         }
       }
-      // Snapshots change rarely: read once a minute, and with every refresh while a snapshot job of this page runs
-      if (Date.now() - this.snapshotsRead > 60000 || this.snapshotJob?.state === 'running') {
+      // Snapshots change rarely: read once a minute, and with every refresh while a job of this page runs
+      if (Date.now() - this.snapshotsRead > 60000 || this.snapshotJob?.state === 'running' || Object.values(this.snapshotDeleteStates).includes('running')) {
         await this.loadSnapshots();
+      }
+      // So do the charts: once a minute, and with every refresh while their values are being applied
+      if (Date.now() - this.helmChartsRead > 60000 || this.configuring) {
+        await this.loadComponents();
       }
       // While not ready this is read with every refresh; once ready, once a minute
       if (!this.upgradeRunning && (!this.readiness || this.readiness.state !== 'ready' || Date.now() - this.readinessRead > 60000)) {
@@ -786,6 +883,25 @@ export default {
         this.snapshotJobs = jobs?.items || [];
       } catch (e) {
         this.snapshotJobs = [];
+      }
+      try {
+        const jobs = await this.workload('get', `/apis/batch/v1/namespaces/${ SNAPSHOT_JOB_NAMESPACE }/jobs?labelSelector=${ encodeURIComponent(`${ SNAPSHOT_DELETE_LABEL }=true`) }`);
+
+        this.snapshotDeleteJobs = jobs?.items || [];
+      } catch (e) {
+        this.snapshotDeleteJobs = [];
+      }
+    },
+
+    /** The HelmChart objects of the workload cluster: the charts of the release are among them. */
+    async loadComponents() {
+      this.helmChartsRead = Date.now();
+      try {
+        this.helmCharts = (await this.workload('get', HELM_CHARTS_PATH))?.items || [];
+        this.helmChartsError = '';
+      } catch (e) {
+        this.helmCharts = null;
+        this.helmChartsError = httpStatus(e) === 403 ? this.t('elemental3.rights.missing', { right: 'list helmcharts.helm.cattle.io' }) : errorText(e);
       }
     },
 
@@ -1138,6 +1254,8 @@ export default {
         skipTlsVerify: s3 ? s3.skipTlsVerify : false,
         accessKey:     '',
         secretKey:     '',
+        caPem:         '',
+        removeCa:      false,
       };
     },
 
@@ -1165,10 +1283,23 @@ export default {
             };
           }
         }
-        await this.mgmt('patch', objectPath(API.controlPlane, this.namespace, this.controlPlane.metadata.name), schedulePatch(this.scheduleTo.cron, Number(this.scheduleTo.retention), s3), 'application/merge-patch+json');
+        // The CA certificate of the endpoint: a Secret of its own; undefined leaves the reference as it is
+        let ca;
+
+        if (this.caChanges && s3 !== null) {
+          ca = null;
+          if (this.caTyped) {
+            const caSecret = s3CaSecret(this.name, this.namespace, this.cluster.metadata?.uid || '', this.caTyped, Date.now().toString(36));
+
+            await this.mgmt('post', collectionPath(API.secret, this.namespace), caSecret);
+            ca = { name: caSecret.metadata.name, namespace: this.namespace };
+          }
+        }
+        await this.mgmt('patch', objectPath(API.controlPlane, this.namespace, this.controlPlane.metadata.name), schedulePatch(this.scheduleTo.cron, Number(this.scheduleTo.retention), s3, ca), 'application/merge-patch+json');
         this.editingSchedule = false;
         this.scheduleTo.accessKey = '';
         this.scheduleTo.secretKey = '';
+        this.scheduleTo.caPem = '';
         await this.load();
       } catch (e) {
         this.actionError = this.t('elemental3.snapshots.scheduleFailed', { error: errorText(e) }, true);
@@ -1188,6 +1319,94 @@ export default {
         await this.loadSnapshots();
       } catch (e) {
         this.actionError = this.t('elemental3.snapshots.nowFailed', { error: errorText(e) }, true);
+      }
+      this.busy = '';
+    },
+
+    /**
+     * Delete a snapshot taken on request: one Job in the workload cluster that calls the node's own
+     * `rke2 etcd-snapshot delete`, on the node that has the file. RKE2 removes the file and, when an S3
+     * target is configured, the object in the bucket.
+     */
+    async deleteSnapshot(name) {
+      const sn = this.deletableSnapshots[name];
+
+      if (this.busy || !this.rancherCluster || !sn) {
+        return;
+      }
+      // The node of the file may be gone (its machine was replaced): then any server node can delete the object
+      const node = sn.onNode && (this.nodes || []).some((n) => n.metadata?.name === sn.node) ? sn.node : '';
+
+      this.confirmSnapshotDelete = '';
+      this.busy = 'snapshotDelete';
+      this.actionError = '';
+      try {
+        await this.workload('post', `/apis/batch/v1/namespaces/${ SNAPSHOT_JOB_NAMESPACE }/jobs`, snapshotDeleteJob(name, node, Date.now().toString(36)));
+        await this.loadSnapshots();
+      } catch (e) {
+        this.actionError = this.t('elemental3.snapshots.deleteFailed', { name, error: errorText(e) }, true);
+      }
+      this.busy = '';
+    },
+
+    // ---- values of the charts of the release ----
+
+    openValues(component) {
+      this.valuesChart = component.chart;
+      this.valuesText = component.customText;
+      this.valuesStep = 'edit';
+      this.valuesDryRun = '';
+      this.valuesEffective = false;
+    },
+
+    closeValues() {
+      this.valuesChart = '';
+      this.valuesText = '';
+      this.valuesStep = 'edit';
+      this.valuesDryRun = '';
+    },
+
+    valuesPatch(dryRun) {
+      const r = this.release;
+      const path = `/apis/${ RELEASE_API.group }/${ RELEASE_API.version }/namespaces/${ r.metadata.namespace }/${ RELEASE_API.resource }/${ r.metadata.name }${ dryRun ? '?dryRun=All' : '' }`;
+
+      return this.workload('patch', path, componentConfigPatch(r, this.valuesChart, this.typedValues.values), 'application/merge-patch+json');
+    },
+
+    /**
+     * The review step: the difference is shown, and the API server and the Lifecycle Manager's admission
+     * webhook judge the change without storing it. A Lifecycle Manager that takes other values only with a
+     * new version refuses here, before anything is written.
+     */
+    async reviewValues() {
+      if (this.busy || !this.valuesChanged || this.configureBlock) {
+        return;
+      }
+      this.busy = 'valuesReview';
+      this.valuesDryRun = '';
+      try {
+        await this.valuesPatch(true);
+      } catch (e) {
+        this.valuesDryRun = errorText(e);
+      }
+      this.valuesStep = 'review';
+      this.busy = '';
+    },
+
+    /** The change: one patch of the Release. The Lifecycle Manager upgrades the chart; no node is visited. */
+    async applyValues() {
+      if (this.busy || !this.valuesChanged || this.configureBlock || this.valuesDryRun) {
+        return;
+      }
+      this.busy = 'values';
+      this.actionError = '';
+      try {
+        this.release = await this.valuesPatch(false);
+        this.closeValues();
+        await this.loadWorkload();
+        await this.loadComponents();
+      } catch (e) {
+        this.actionError = this.t('elemental3.components.applyFailed', { error: errorText(e) }, true);
       }
       this.busy = '';
     },
@@ -1262,7 +1481,7 @@ export default {
 
     stateColor(state) {
       return {
-        done: 'bg-success', ready: 'bg-success', applied: 'bg-success', active: 'bg-info', provisioning: 'bg-info', upgrading: 'bg-info', inProgress: 'bg-info', pending: 'bg-info', error: 'bg-error', failed: 'bg-error', deleting: 'bg-warning'
+        done: 'bg-success', ready: 'bg-success', applied: 'bg-success', active: 'bg-info', provisioning: 'bg-info', upgrading: 'bg-info', configuring: 'bg-info', inProgress: 'bg-info', pending: 'bg-info', error: 'bg-error', failed: 'bg-error', deleting: 'bg-warning'
       }[state] || 'bg-darker';
     },
 
@@ -1785,7 +2004,7 @@ export default {
           data-testid="elemental3-upgrade-progress"
         >
           <h4>
-            {{ t('elemental3.release.progressTitle', { version: release.spec.version }) }}
+            {{ t(componentChange.state === 'none' ? 'elemental3.release.progressTitle' : 'elemental3.components.progressTitle', { version: release.spec.version }) }}
             <span
               class="badge-state"
               :class="stateColor(upgrade)"
@@ -2225,7 +2444,7 @@ export default {
             <b class="mr-5">{{ t('elemental3.snapshots.schedule') }}</b>
             <template v-if="!editingSchedule">
               <span data-testid="elemental3-snapshot-schedule-current">{{ schedule.enabled ? t(schedule.stated ? 'elemental3.snapshots.scheduleStated' : 'elemental3.snapshots.scheduleDefault', { cron: schedule.cron, retention: schedule.retention }) : t('elemental3.snapshots.scheduleOff') }}<template v-if="schedule.s3">
-                · S3 {{ schedule.s3 }}
+                · S3 {{ schedule.s3 }} ({{ t(schedule.s3Config.skipTlsVerify ? 'elemental3.snapshots.s3.notVerified' : (schedule.s3CaSecret ? 'elemental3.snapshots.s3.verifiedCa' : 'elemental3.snapshots.s3.verified')) }})
               </template></span>
               <button
                 type="button"
@@ -2287,6 +2506,40 @@ export default {
                   >
                   {{ t('elemental3.snapshots.s3.skipTlsVerify') }}
                 </label>
+                <label
+                  class="e3-ca"
+                  :class="{ 'text-error': !!caInvalid }"
+                >{{ t(schedule.s3CaSecret ? 'elemental3.snapshots.s3.caReplace' : 'elemental3.snapshots.s3.ca') }}
+                  <textarea
+                    v-model="scheduleTo.caPem"
+                    rows="4"
+                    spellcheck="false"
+                    placeholder="-----BEGIN CERTIFICATE-----"
+                    data-testid="elemental3-snapshot-s3-ca"
+                  />
+                </label>
+                <div
+                  v-if="caInvalid"
+                  class="text-error e3-small"
+                  data-testid="elemental3-snapshot-s3-ca-invalid"
+                >
+                  {{ t(`elemental3.snapshots.s3.caInvalid.${ caInvalid }`) }}
+                </div>
+                <label
+                  v-if="schedule.s3CaSecret"
+                  class="e3-check"
+                >
+                  <input
+                    v-model="scheduleTo.removeCa"
+                    type="checkbox"
+                    :disabled="!!caTyped"
+                    data-testid="elemental3-snapshot-s3-ca-remove"
+                  >
+                  {{ t('elemental3.snapshots.s3.caRemove', { secret: schedule.s3CaSecret }) }}
+                </label>
+                <div class="text-muted e3-small">
+                  {{ t('elemental3.snapshots.s3.caNote') }}
+                </div>
                 <div class="text-muted e3-small">
                   {{ t('elemental3.snapshots.s3.note') }}
                 </div>
@@ -2307,6 +2560,9 @@ export default {
               >
                 {{ t('generic.cancel') }}
               </button>
+              <div class="text-muted e3-small">
+                {{ t('elemental3.snapshots.retentionNote') }}
+              </div>
               <div class="text-muted e3-small">
                 {{ t('elemental3.snapshots.scheduleNote') }}
               </div>
@@ -2359,6 +2615,7 @@ export default {
                 <th>{{ t('elemental3.snapshots.size') }}</th>
                 <th>{{ t('elemental3.snapshots.location') }}</th>
                 <th>{{ t('elemental3.snapshots.state') }}</th>
+                <th />
               </tr>
             </thead>
             <tbody>
@@ -2373,9 +2630,53 @@ export default {
                 <td>{{ sn.sizeText }}</td>
                 <td>{{ sn.location }}</td>
                 <td>{{ sn.error || (sn.ready ? t('elemental3.snapshots.ready') : t('elemental3.snapshots.notReady')) }}</td>
+                <td class="e3-actions">
+                  <template v-if="deletableSnapshots[sn.name]">
+                    <span
+                      v-if="snapshotDeleteStates[sn.name] === 'running'"
+                      class="text-muted"
+                      data-testid="elemental3-snapshot-deleting"
+                    >{{ t('elemental3.snapshots.deleting') }}</span>
+                    <template v-else-if="confirmSnapshotDelete === sn.name">
+                      <span class="mr-5">{{ t(deletableSnapshots[sn.name].inS3 ? (deletableSnapshots[sn.name].onNode ? 'elemental3.snapshots.deleteConfirmBoth' : 'elemental3.snapshots.deleteConfirmS3') : 'elemental3.snapshots.deleteConfirmNode', { node: deletableSnapshots[sn.name].node }) }}</span>
+                      <button
+                        type="button"
+                        class="btn btn-sm bg-error"
+                        :disabled="!!busy"
+                        data-testid="elemental3-snapshot-delete-confirm"
+                        @click="deleteSnapshot(sn.name)"
+                      >
+                        {{ t('elemental3.snapshots.delete') }}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm role-secondary"
+                        @click="confirmSnapshotDelete = ''"
+                      >
+                        {{ t('generic.cancel') }}
+                      </button>
+                    </template>
+                    <template v-else>
+                      <span
+                        v-if="snapshotDeleteStates[sn.name] === 'failed'"
+                        class="text-error mr-5"
+                        data-testid="elemental3-snapshot-delete-failed"
+                      >{{ t('elemental3.snapshots.deleteJobFailed') }}</span>
+                      <button
+                        type="button"
+                        class="btn btn-sm role-secondary"
+                        :disabled="!rancherReady || !!busy || upgradeRunning"
+                        data-testid="elemental3-snapshot-delete"
+                        @click="confirmSnapshotDelete = sn.name"
+                      >
+                        {{ t('elemental3.snapshots.delete') }}
+                      </button>
+                    </template>
+                  </template>
+                </td>
               </tr>
               <tr v-if="!snapshotList.length">
-                <td colspan="6">
+                <td colspan="7">
                   {{ t('elemental3.snapshots.none') }}
                 </td>
               </tr>
@@ -2383,6 +2684,223 @@ export default {
           </table>
           <p class="text-muted e3-small">
             {{ t('elemental3.snapshots.note') }}
+          </p>
+        </Tab>
+
+        <Tab
+          name="components"
+          :label="t('elemental3.components.title')"
+          :weight="3.4"
+        >
+          <Banner
+            v-if="!rancherReady"
+            color="info"
+            :label="t('elemental3.components.notImported')"
+          />
+          <Banner
+            v-else-if="helmChartsError"
+            color="warning"
+            data-testid="elemental3-components-error"
+            :label="helmChartsError"
+          />
+          <template v-else>
+            <Banner
+              v-if="configureBlock"
+              color="info"
+              data-testid="elemental3-components-blocked"
+              :data-reason="configureBlock"
+              :label="t(`elemental3.components.blocked.${ configureBlock }`, { version: release && release.spec ? release.spec.version : '' })"
+            />
+            <div
+              v-if="componentChange.state !== 'none'"
+              class="e3-setting"
+              data-testid="elemental3-components-change"
+              :data-state="componentChange.state"
+            >
+              <span
+                class="badge-state mr-5"
+                :class="stateColor(componentChange.state)"
+              >{{ t(`elemental3.components.state.${ componentChange.state }`) }}</span>
+              <span>{{ t(`elemental3.components.change.${ componentChange.state }`) }}</span>
+              <div
+                v-if="componentChange.message"
+                :class="componentChange.state === 'failed' ? 'text-error' : 'text-muted'"
+                data-testid="elemental3-components-message"
+              >
+                {{ componentChange.message }}
+              </div>
+            </div>
+            <table
+              class="e3-table"
+              data-testid="elemental3-components"
+            >
+              <thead>
+                <tr>
+                  <th>{{ t('elemental3.components.chart') }}</th>
+                  <th>{{ t('elemental3.components.version') }}</th>
+                  <th>{{ t('elemental3.components.namespace') }}</th>
+                  <th>{{ t('elemental3.components.custom') }}</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                <template
+                  v-for="c in componentList"
+                  :key="c.chart"
+                >
+                  <tr
+                    data-testid="elemental3-component"
+                    :data-chart="c.chart"
+                  >
+                    <td>{{ c.chart }}</td>
+                    <td>{{ c.version }}</td>
+                    <td>{{ c.namespace }}</td>
+                    <td data-testid="elemental3-component-custom">
+                      <pre
+                        v-if="c.customText"
+                        class="e3-values"
+                      >{{ c.customText }}</pre>
+                      <span
+                        v-else
+                        class="text-muted"
+                      >{{ t('elemental3.components.noCustom') }}</span>
+                      <div
+                        v-if="c.secret"
+                        class="text-muted e3-small"
+                      >
+                        {{ t('elemental3.components.fromSecret', { secret: c.secret }) }}
+                      </div>
+                    </td>
+                    <td class="e3-actions">
+                      <button
+                        v-if="valuesChart !== c.chart"
+                        type="button"
+                        class="btn btn-sm role-secondary"
+                        :disabled="!!configureBlock || !!busy || !!releaseDenied"
+                        data-testid="elemental3-component-edit"
+                        @click="openValues(c)"
+                      >
+                        {{ t('elemental3.components.edit') }}
+                      </button>
+                    </td>
+                  </tr>
+                  <tr
+                    v-if="valuesChart === c.chart"
+                    data-testid="elemental3-component-form"
+                  >
+                    <td colspan="5">
+                      <template v-if="valuesStep === 'edit'">
+                        <label class="e3-values-label">{{ t('elemental3.components.yours', { chart: c.chart }) }}
+                          <textarea
+                            v-model="valuesText"
+                            rows="10"
+                            spellcheck="false"
+                            class="e3-values-input"
+                            data-testid="elemental3-component-values"
+                          />
+                        </label>
+                        <div
+                          v-if="typedValues.error"
+                          class="text-error"
+                          data-testid="elemental3-component-values-invalid"
+                        >
+                          {{ t(`elemental3.components.invalid.${ typedValues.error }`, { detail: typedValues.detail }, true) }}
+                        </div>
+                        <Banner
+                          v-if="c.lifecycleManager"
+                          color="warning"
+                          :label="t('elemental3.components.lifecycleManager')"
+                        />
+                        <div class="mt-5">
+                          <button
+                            type="button"
+                            class="btn btn-sm role-primary"
+                            :disabled="!valuesChanged || !!busy || !!configureBlock"
+                            data-testid="elemental3-component-review"
+                            @click="reviewValues"
+                          >
+                            {{ t('elemental3.components.review') }}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm role-secondary"
+                            @click="closeValues"
+                          >
+                            {{ t('generic.cancel') }}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm role-tertiary"
+                            data-testid="elemental3-component-effective-toggle"
+                            @click="valuesEffective = !valuesEffective"
+                          >
+                            {{ t(valuesEffective ? 'elemental3.components.hideEffective' : 'elemental3.components.showEffective') }}
+                          </button>
+                        </div>
+                        <div
+                          v-if="valuesEffective"
+                          data-testid="elemental3-component-effective"
+                        >
+                          <div class="text-muted e3-small mt-5">
+                            {{ t('elemental3.components.effectiveNote') }}
+                          </div>
+                          <pre class="e3-values">{{ c.effectiveText || t('elemental3.components.noEffective') }}</pre>
+                        </div>
+                        <div class="text-muted e3-small mt-5">
+                          {{ t('elemental3.components.editNote') }}
+                        </div>
+                      </template>
+                      <template v-else>
+                        <b>{{ t('elemental3.components.reviewTitle', { chart: c.chart }) }}</b>
+                        <pre
+                          class="e3-values e3-diff"
+                          data-testid="elemental3-component-diff"
+                        ><span
+                          v-for="(l, i) in valuesDiff"
+                          :key="i"
+                          :class="l.op === '+' ? 'e3-diff-add' : (l.op === '-' ? 'e3-diff-del' : '')"
+                        >{{ l.op }} {{ l.text }}
+</span><span v-if="!valuesDiff.length">{{ t('elemental3.components.noCustom') }}</span></pre>
+                        <p class="mb-5">
+                          {{ t(typedValues.values ? 'elemental3.components.reviewWhat' : 'elemental3.components.reviewRemove', { chart: c.chart, version: c.version }) }}
+                        </p>
+                        <Banner
+                          v-if="valuesDryRun"
+                          color="error"
+                          data-testid="elemental3-component-refused"
+                          :label="t('elemental3.components.refused', { error: valuesDryRun }, true)"
+                        />
+                        <button
+                          type="button"
+                          class="btn btn-sm role-primary"
+                          :disabled="!valuesChanged || !!busy || !!configureBlock || !!valuesDryRun"
+                          data-testid="elemental3-component-apply"
+                          @click="applyValues"
+                        >
+                          {{ t('elemental3.components.apply') }}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm role-secondary"
+                          data-testid="elemental3-component-back"
+                          @click="valuesStep = 'edit'"
+                        >
+                          {{ t('elemental3.components.back') }}
+                        </button>
+                      </template>
+                    </td>
+                  </tr>
+                </template>
+                <tr v-if="!componentList.length">
+                  <td colspan="5">
+                    {{ t(helmCharts === null ? 'elemental3.components.loading' : 'elemental3.components.none') }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </template>
+          <p class="text-muted e3-small">
+            {{ t('elemental3.components.note') }}
           </p>
         </Tab>
 
@@ -2605,6 +3123,48 @@ export default {
   .e3-check input {
     width: auto;
     margin: 0 4px 0 0;
+  }
+  .e3-ca {
+    display: block !important;
+    margin-top: 6px;
+
+    textarea {
+      display: block;
+      width: 560px;
+      max-width: 100%;
+      font-family: monospace;
+      font-size: 12px;
+    }
+  }
+  .e3-values {
+    margin: 0;
+    padding: 6px 8px;
+    max-height: 320px;
+    overflow: auto;
+    font-size: 12px;
+    background: var(--box-bg);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    white-space: pre;
+  }
+  .e3-values-label {
+    display: block;
+  }
+  .e3-values-input {
+    display: block;
+    width: 100%;
+    font-family: monospace;
+    font-size: 12px;
+  }
+  .e3-diff {
+    margin: 6px 0;
+
+    .e3-diff-add {
+      color: var(--success);
+    }
+    .e3-diff-del {
+      color: var(--error);
+    }
   }
   .e3-panel select {
     display: inline-block;

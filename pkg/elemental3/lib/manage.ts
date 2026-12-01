@@ -330,6 +330,8 @@ export interface SnapshotSchedule {
   /** S3 target as configured (endpoint/bucket), '' when snapshots stay on the nodes */
   s3: string;
   s3Config: S3Target | null;
+  /** Name of the Secret with the CA certificate the endpoint's certificate is verified against, '' when none */
+  s3CaSecret: string;
 }
 
 export interface S3Target {
@@ -356,6 +358,7 @@ export function snapshotSchedule(controlPlane: any): SnapshotSchedule {
     s3Config:  b.s3?.endpoint ? {
       endpoint: `${ b.s3.endpoint }`, bucket: `${ b.s3.bucket || '' }`, folder: `${ b.s3.folder || '' }`, region: `${ b.s3.region || '' }`, skipTlsVerify: b.s3.enforceSslVerify !== true
     } : null,
+    s3CaSecret: b.s3?.endpoint ? `${ b.s3.endpointCAsecret?.name || '' }` : '',
   };
 }
 
@@ -417,12 +420,55 @@ export function s3Secret(clusterName: string, namespace: string, clusterUid: str
   };
 }
 
+const PEM_CERTIFICATE = /-----BEGIN CERTIFICATE-----\s+([A-Za-z0-9+/=\s]+?)-----END CERTIFICATE-----/g;
+
+/**
+ * Number of certificates in a PEM text; 0 when the text is not usable as a CA bundle: something else than
+ * certificates in it (a key, for instance), or a certificate body that is not base64.
+ */
+export function pemCertificates(text: string): number {
+  const t = `${ text || '' }`.trim();
+  const blocks = t.match(PEM_CERTIFICATE) || [];
+  const rest = t.replace(PEM_CERTIFICATE, '').trim();
+
+  if (!blocks.length || rest) {
+    return 0;
+  }
+  const bodies = blocks.map((b) => b.replace(/-----(BEGIN|END) CERTIFICATE-----/g, '').replace(/\s+/g, ''));
+
+  return bodies.every((b) => b.length >= 64 && b.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(b)) ? blocks.length : 0;
+}
+
+/**
+ * The Secret the RKE2 provider reads the CA certificate of the S3 endpoint from (key `ca.pem`), owned by
+ * the Cluster. A Secret of its own, so that the certificate can change without the S3 keys being typed again.
+ */
+export function s3CaSecret(clusterName: string, namespace: string, clusterUid: string, pem: string, stamp: string): any {
+  const suffix = `-etcd-s3-ca-${ stamp }`;
+  const metadata: any = {
+    name:   `${ clusterName.slice(0, 63 - suffix.length) }${ suffix }`,
+    namespace,
+    labels: { 'cluster.x-k8s.io/cluster-name': clusterName, [CREATED_BY_LABEL]: CREATED_BY_VALUE },
+  };
+
+  if (clusterUid) {
+    metadata.ownerReferences = [{
+      apiVersion: `${ API.cluster.group }/${ API.cluster.version }`, kind: API.cluster.kind, name: clusterName, uid: clusterUid
+    }];
+  }
+
+  return {
+    apiVersion: 'v1', kind: 'Secret', metadata, type: 'Opaque', stringData: { 'ca.pem': `${ pem.trim() }\n` }
+  };
+}
+
 /**
  * The schedule is RKE2 server configuration: the RKE2 provider writes it into the configuration of new
  * control plane machines only, so a change replaces the control plane machines one by one.
  * `s3`: undefined leaves the S3 target as it is, null removes it, a target with the name of its Secret sets it.
+ * `ca`: undefined leaves the CA certificate of the endpoint as it is, null removes it, a Secret reference sets it.
  */
-export function schedulePatch(cron: string, retention: number, s3?: (S3Target & { secretName: string; secretNamespace: string }) | null): any {
+export function schedulePatch(cron: string, retention: number, s3?: (S3Target & { secretName: string; secretNamespace: string }) | null, ca?: { name: string; namespace: string } | null): any {
   const backupConfig: any = { scheduleCron: cron.trim().replace(/\s+/g, ' '), retention: `${ retention }` };
 
   if (s3 === null) {
@@ -436,6 +482,10 @@ export function schedulePatch(cron: string, retention: number, s3?: (S3Target & 
       enforceSslVerify:   !s3.skipTlsVerify,
       s3CredentialSecret: { name: s3.secretName, namespace: s3.secretNamespace },
     };
+  }
+  if (ca !== undefined && s3 !== null) {
+    // A merge patch: only the reference changes when the target itself stays as it is
+    backupConfig.s3 = { ...(backupConfig.s3 || {}), endpointCAsecret: ca };
   }
 
   return { spec: { serverConfig: { etcd: { backupConfig } } } };
@@ -487,6 +537,92 @@ export function snapshotJob(stamp: string, image: string = SNAPSHOT_IMAGE): any 
       },
     },
   };
+}
+
+// ---- Deleting snapshots taken on request ----
+
+export const SNAPSHOT_DELETE_LABEL = 'elemental.suse.com/etcd-snapshot-delete';
+/** Annotation of a delete Job with the names it deletes, separated by blanks */
+export const SNAPSHOT_DELETE_NAMES = 'elemental.suse.com/etcd-snapshot-names';
+
+const SNAPSHOT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
+
+/** A snapshot name that can be handed to a shell as it is. RKE2's own names are of this form. */
+export function validSnapshotName(name: string): boolean {
+  return SNAPSHOT_NAME.test(`${ name || '' }`);
+}
+
+export interface OnDemandSnapshot {
+  name: string;
+  /** Node that has the snapshot as a file, '' when it is only in the bucket */
+  node: string;
+  onNode: boolean;
+  inS3: boolean;
+}
+
+/**
+ * Snapshots taken with "Snapshot now", one entry per snapshot: RKE2 records the file on the node and the
+ * object in the bucket as two rows with the same snapshot name. Scheduled snapshots are not in the list:
+ * retention removes them, and deleting one by hand is not offered.
+ */
+export function onDemandSnapshots(rows: SnapshotRow[]): OnDemandSnapshot[] {
+  const byName: { [name: string]: OnDemandSnapshot } = {};
+
+  rows.filter((r) => r.name.startsWith(`${ ON_DEMAND_PREFIX }-`) && validSnapshotName(r.name)).forEach((r) => {
+    const e = byName[r.name] || (byName[r.name] = {
+      name: r.name, node: '', onNode: false, inS3: false
+    });
+
+    if (r.s3) {
+      e.inS3 = true;
+    } else {
+      e.onNode = true;
+      e.node = r.node;
+    }
+  });
+
+  return Object.values(byName);
+}
+
+/**
+ * Deleting a snapshot: a Job in the workload cluster that runs `rke2 etcd-snapshot delete <name>` on a
+ * server node, as "Snapshot now" runs `save`. RKE2 removes the file from that node and, when an S3 target
+ * is configured, the object from the bucket. `node`: the node that holds the file; '' runs the Job on any
+ * server node, which is enough for a snapshot that is only in the bucket. Throws for a name that is not a
+ * plain snapshot name: it becomes part of a shell command.
+ */
+export function snapshotDeleteJob(snapshotName: string, node: string, stamp: string, image: string = SNAPSHOT_IMAGE): any {
+  if (!validSnapshotName(snapshotName)) {
+    throw new Error(`not a snapshot name: ${ snapshotName }`);
+  }
+  const job = snapshotJob(stamp, image);
+  const command = `PATH=/var/lib/rancher/rke2/bin:/opt/rke2/bin:/usr/local/bin:/usr/bin:/bin:$PATH rke2 etcd-snapshot delete ${ snapshotName }`;
+  const container = job.spec.template.spec.containers[0];
+
+  job.metadata.name = `elemental-etcd-snapshot-delete-${ stamp }`;
+  job.metadata.labels = { [SNAPSHOT_DELETE_LABEL]: 'true', [CREATED_BY_LABEL]: CREATED_BY_VALUE };
+  job.metadata.annotations = { [SNAPSHOT_DELETE_NAMES]: snapshotName };
+  job.spec.template.metadata.labels = { [SNAPSHOT_DELETE_LABEL]: 'true' };
+  container.name = 'delete';
+  container.command = [...container.command.slice(0, -1), command];
+  if (node) {
+    job.spec.template.spec.nodeSelector = { ...job.spec.template.spec.nodeSelector, 'kubernetes.io/hostname': node };
+  }
+
+  return job;
+}
+
+/** Names the delete Jobs are working on, or failed to delete: running and failed Jobs by snapshot name. */
+export function snapshotDeletes(jobs: any[] | null | undefined): { [name: string]: SnapshotJobState } {
+  const out: { [name: string]: SnapshotJobState } = {};
+
+  [...(jobs || [])].sort((a, b) => `${ a?.metadata?.creationTimestamp }`.localeCompare(`${ b?.metadata?.creationTimestamp }`)).forEach((j) => {
+    `${ j?.metadata?.annotations?.[SNAPSHOT_DELETE_NAMES] || '' }`.split(/\s+/).filter((n) => !!n).forEach((n) => {
+      out[n] = snapshotJobState(j);
+    });
+  });
+
+  return out;
 }
 
 export type SnapshotJobState = 'running' | 'done' | 'failed';

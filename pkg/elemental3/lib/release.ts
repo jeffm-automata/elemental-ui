@@ -235,7 +235,8 @@ function phaseState(c: any): UpgradePhaseState {
   if (!c) {
     return 'waiting';
   }
-  if (c.reason === 'Skipped') {
+  // VersionApplied: the phase had nothing to do because only the configuration of the components changed
+  if (c.reason === 'Skipped' || c.reason === 'VersionApplied') {
     return 'skipped';
   }
   if (c.status === 'True') {

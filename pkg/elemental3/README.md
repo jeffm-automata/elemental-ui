@@ -128,3 +128,23 @@ yarn build-pkg elemental3
 yarn lint:elemental3
 yarn test:elemental3
 ```
+
+## Chart values, S3 CA certificate, deleting a snapshot (0.7.0)
+
+**Chart values** (tab of the cluster page). Lists the charts of the release that are installed and upgraded by the
+Lifecycle Manager (HelmChart objects in `kube-system` of the workload cluster that carry its label), with the user's
+own values. "Edit values" takes YAML, checks that it is a mapping, shows the difference line by line, asks the API
+server and the Lifecycle Manager's webhook with a dry run, and on "Apply" writes one merge patch of the cluster's
+`Release`: `spec.componentConfiguration.helm` with the entry of that chart replaced. Nothing else is written. A
+Lifecycle Manager that knows the reason `VersionApplied` (carried build 0.3.1-e3p.5 or later) then upgrades that chart
+only; no node is visited. The tab shows the state of the change from the Release's conditions, with Helm's error when
+the chart refuses the values, and the values can then be corrected. Not offered on a cluster without a Release (never
+upgraded through the Lifecycle Manager): creating one would start an upgrade that visits every node.
+
+**S3 endpoint with a private CA.** The S3 form takes a CA certificate (PEM). It is written to a Secret of its own
+(key `ca.pem`, owned by the Cluster) and referenced as `backupConfig.s3.endpointCAsecret`; verification stays on.
+
+**Deleting a snapshot taken with Snapshot now.** One Job in `kube-system` of the workload cluster that runs
+`rke2 etcd-snapshot delete <name>` on the node that has the file; RKE2 removes the file and, with an S3 target, the
+object. Scheduled snapshots are not offered for deletion: retention removes them.
+

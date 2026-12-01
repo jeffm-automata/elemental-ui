@@ -1,7 +1,8 @@
 import {
   DEFAULT_SNAPSHOT_CRON, ROTATED_ANNOTATION, oldestCertificates, SNAPSHOT_IMAGE, invalidS3, s3Secret, sameS3, healthCheck, healthCheckFor, healthCheckName, healthCheckSummary, lastRotation, parseLabels,
   poolBootstrapPatch, poolLabels, relabelledBootstrapTemplate, rotatePatches, rotationProgress, rotationStamp, sameLabels, schedulePatch,
-  sizeText, snapshotJob, snapshotJobState, snapshotRows, snapshotSchedule, validCron, validMinutes, validRetention
+  sizeText, snapshotJob, snapshotJobState, snapshotRows, snapshotSchedule, validCron, validMinutes, validRetention,
+  SNAPSHOT_DELETE_LABEL, SNAPSHOT_DELETE_NAMES, onDemandSnapshots, pemCertificates, s3CaSecret, snapshotDeleteJob, snapshotDeletes, validSnapshotName
 } from '../manage';
 
 describe('automatic replacement', () => {
@@ -224,7 +225,7 @@ describe('etcd snapshots', () => {
 
   it('shows RKE2 defaults when the control plane states nothing', () => {
     expect(snapshotSchedule({ spec: { serverConfig: {} } })).toStrictEqual({
-      enabled: true, cron: DEFAULT_SNAPSHOT_CRON, retention: 5, stated: false, s3: '', s3Config: null
+      enabled: true, cron: DEFAULT_SNAPSHOT_CRON, retention: 5, stated: false, s3: '', s3Config: null, s3CaSecret: ''
     });
     expect(snapshotSchedule({
       spec: {
@@ -244,7 +245,8 @@ describe('etcd snapshots', () => {
       s3:        's3.example.com/b',
       s3Config:  {
         endpoint: 's3.example.com', bucket: 'b', folder: '', region: '', skipTlsVerify: true
-      }
+      },
+      s3CaSecret: '',
     });
     expect(snapshotSchedule({ spec: { serverConfig: { etcd: { backupConfig: { disableAutomaticSnapshots: true } } } } }).enabled).toBe(false);
   });
@@ -318,5 +320,132 @@ describe('etcd snapshots', () => {
     expect(snapshotJobState({ status: { succeeded: 1 } })).toBe('done');
     expect(snapshotJobState({ status: { failed: 1 } })).toBe('failed');
     expect(snapshotJobState({ status: { conditions: [{ type: 'Failed', status: 'True' }] } })).toBe('failed');
+  });
+});
+
+describe('CA certificate of the S3 endpoint', () => {
+  const body = `${ 'MIIBhTCCASugAwIBAgIQIRi6zePL6mKjOipn+dNuaTAKBggqhkjOPQQDAjASMRAw'.repeat(1) }\n${ 'DgYDVQQKEwdBY21lIENvMB4XDTE3MTAyMDE5NDMwNloXDTE4MTAyMDE5NDMwNlow' }\n`;
+  const pem = `-----BEGIN CERTIFICATE-----\n${ body }-----END CERTIFICATE-----\n`;
+
+  it('counts the certificates of a PEM text', () => {
+    expect(pemCertificates(pem)).toBe(1);
+    expect(pemCertificates(`${ pem }\n${ pem }`)).toBe(2);
+    expect(pemCertificates(`  ${ pem }  `)).toBe(1);
+  });
+
+  it('refuses what is not only certificates', () => {
+    expect(pemCertificates('')).toBe(0);
+    expect(pemCertificates('not a certificate')).toBe(0);
+    expect(pemCertificates(`${ pem }trailing text`)).toBe(0);
+    expect(pemCertificates(`${ pem }-----BEGIN PRIVATE KEY-----\n${ body }-----END PRIVATE KEY-----\n`)).toBe(0);
+    expect(pemCertificates('-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----')).toBe(0);
+  });
+
+  it('writes the certificate to a Secret of its own under the key the RKE2 provider reads, owned by the Cluster', () => {
+    const s = s3CaSecret('demo', 'ns', 'uid-1', `\n${ pem }\n`, 'abc');
+
+    expect(s.metadata.name).toBe('demo-etcd-s3-ca-abc');
+    expect(s.metadata.ownerReferences).toStrictEqual([{
+      apiVersion: 'cluster.x-k8s.io/v1beta2', kind: 'Cluster', name: 'demo', uid: 'uid-1'
+    }]);
+    expect(s.stringData).toStrictEqual({ 'ca.pem': pem });
+    expect(s3CaSecret('c'.repeat(80), 'ns', '', pem, 'abc').metadata.name).toHaveLength(63);
+  });
+
+  it('reads the name of the CA Secret from the control plane object', () => {
+    const cp = (s3: any) => ({ spec: { serverConfig: { etcd: { backupConfig: { s3 } } } } });
+
+    expect(snapshotSchedule(cp({
+      endpoint: 'h:9000', bucket: 'b', endpointCAsecret: { name: 'demo-etcd-s3-ca-abc', namespace: 'ns' }
+    })).s3CaSecret).toBe('demo-etcd-s3-ca-abc');
+    expect(snapshotSchedule(cp({ endpoint: 'h:9000', bucket: 'b' })).s3CaSecret).toBe('');
+    expect(snapshotSchedule({}).s3CaSecret).toBe('');
+  });
+
+  it('sets, keeps and removes the reference in the patch of the schedule', () => {
+    const target = {
+      endpoint: 'h:9000', bucket: 'b', folder: '', region: '', skipTlsVerify: false, secretName: 'keys', secretNamespace: 'ns'
+    };
+    const s3 = (p: any) => p.spec.serverConfig.etcd.backupConfig.s3;
+
+    // The target stays: only the reference is patched
+    expect(s3(schedulePatch('0 0 * * *', 5, undefined, { name: 'ca', namespace: 'ns' }))).toStrictEqual({ endpointCAsecret: { name: 'ca', namespace: 'ns' } });
+    expect(s3(schedulePatch('0 0 * * *', 5, undefined, null))).toStrictEqual({ endpointCAsecret: null });
+    expect(s3(schedulePatch('0 0 * * *', 5))).toBeUndefined();
+    // A new target with a certificate, verification on
+    expect(s3(schedulePatch('0 0 * * *', 5, target, { name: 'ca', namespace: 'ns' }))).toMatchObject({
+      endpoint: 'h:9000', enforceSslVerify: true, endpointCAsecret: { name: 'ca', namespace: 'ns' }
+    });
+    expect('endpointCAsecret' in s3(schedulePatch('0 0 * * *', 5, target))).toBe(false);
+    // No target: nothing to verify
+    expect(s3(schedulePatch('0 0 * * *', 5, null, { name: 'ca', namespace: 'ns' }))).toBeNull();
+  });
+});
+
+describe('deleting a snapshot taken on request', () => {
+  const row = (name: string, node: string, s3: boolean) => ({
+    name, node, location: s3 ? `s3://b/${ name }` : `file:///var/lib/rancher/rke2/server/db/snapshots/${ name }`, s3, size: 1, created: '2026-12-01T10:00:00Z', ready: true, error: ''
+  });
+
+  it('accepts RKE2\'s snapshot names and nothing a shell would read as more', () => {
+    expect(validSnapshotName('on-demand-demo-cp-abcde-1796120000')).toBe(true);
+    expect(['', 'a b', 'a;rm -rf /', '$(x)', '-rf', 'a/b', 'a`b`', `a\nb`].some(validSnapshotName)).toBe(false);
+  });
+
+  it('lists one entry per snapshot taken on request, on the node, in the bucket or both; no scheduled ones', () => {
+    expect(onDemandSnapshots([
+      row('on-demand-cp1-1', 'cp1', false), row('on-demand-cp1-1', 'cp1', true),
+      row('on-demand-gone-2', 'gone', true),
+      row('on-demand-cp1-3', 'cp1', false),
+      row('etcd-snapshot-cp1-4', 'cp1', false), row('etcd-snapshot-cp1-4', 'cp1', true),
+      row('on-demand-x;y', 'cp1', false),
+    ])).toStrictEqual([
+      {
+        name: 'on-demand-cp1-1', node: 'cp1', onNode: true, inS3: true
+      },
+      {
+        name: 'on-demand-gone-2', node: '', onNode: false, inS3: true
+      },
+      {
+        name: 'on-demand-cp1-3', node: 'cp1', onNode: true, inS3: false
+      },
+    ]);
+  });
+
+  it('runs rke2 etcd-snapshot delete on the node that has the file', () => {
+    const job = snapshotDeleteJob('on-demand-cp1-1', 'cp1', 'abc');
+    const pod = job.spec.template.spec;
+
+    expect(job.metadata.name).toBe('elemental-etcd-snapshot-delete-abc');
+    expect(job.metadata.namespace).toBe('kube-system');
+    expect(job.metadata.labels[SNAPSHOT_DELETE_LABEL]).toBe('true');
+    expect(job.metadata.annotations[SNAPSHOT_DELETE_NAMES]).toBe('on-demand-cp1-1');
+    expect(pod.nodeSelector).toStrictEqual({ 'node-role.kubernetes.io/etcd': 'true', 'kubernetes.io/hostname': 'cp1' });
+    expect(pod.containers[0].command.slice(-1)[0]).toMatch(/ rke2 etcd-snapshot delete on-demand-cp1-1$/);
+    expect(pod.containers[0].command.slice(0, 3)).toStrictEqual(['nsenter', '-t', '1']);
+    expect(job.spec.backoffLimit).toBe(0);
+  });
+
+  it('runs on any server node for a snapshot that is only in the bucket, and is not a snapshot job', () => {
+    const job = snapshotDeleteJob('on-demand-gone-2', '', 'abc');
+
+    expect(job.spec.template.spec.nodeSelector).toStrictEqual({ 'node-role.kubernetes.io/etcd': 'true' });
+    expect('elemental.suse.com/etcd-snapshot' in job.metadata.labels).toBe(false);
+    expect('elemental.suse.com/etcd-snapshot' in job.spec.template.metadata.labels).toBe(false);
+  });
+
+  it('refuses a name that is not a snapshot name', () => {
+    expect(() => snapshotDeleteJob('x; reboot', 'cp1', 'abc')).toThrow('not a snapshot name');
+  });
+
+  it('knows which snapshots a delete job is working on or failed for; the newest job counts', () => {
+    const job = (name: string, at: string, status: any) => ({ metadata: { creationTimestamp: at, annotations: { [SNAPSHOT_DELETE_NAMES]: name } }, status });
+
+    expect(snapshotDeletes([
+      job('on-demand-a', '2026-12-01T10:00:00Z', { failed: 1 }),
+      job('on-demand-b', '2026-12-01T10:01:00Z', {}),
+      job('on-demand-a', '2026-12-01T10:02:00Z', { succeeded: 1 }),
+    ])).toStrictEqual({ 'on-demand-a': 'done', 'on-demand-b': 'running' });
+    expect(snapshotDeletes(null)).toStrictEqual({});
   });
 });

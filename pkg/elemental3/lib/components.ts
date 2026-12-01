@@ -1,0 +1,318 @@
+/**
+ * The values of the Helm charts of a release on a running cluster (J-MANAGE-08, the chart value part).
+ *
+ * The charts of a release are upgraded by the Lifecycle Manager; a user's own values for them are part of
+ * the cluster's one Release object (`spec.componentConfiguration.helm`). A Lifecycle Manager that knows
+ * the reason `VersionApplied` accepts a change of that field without a new version and then upgrades only
+ * the charts whose values changed: no node is visited. The page writes that one field and reads the
+ * Release's conditions; it does nothing to a chart itself.
+ */
+import jsyaml from 'js-yaml';
+
+/** HelmChart objects of the Helm controller in the workload cluster; the Lifecycle Manager works through them */
+export const HELM_CHARTS_PATH = '/apis/helm.cattle.io/v1/namespaces/kube-system/helmcharts';
+/** Label the Lifecycle Manager puts on the HelmChart objects of the charts it upgrades */
+export const RELEASE_NAME_LABEL = 'lifecycle.suse.com/release';
+/** A HelmChart object with this annotation is ignored by the Helm controller (Rancher's upgrade controller) */
+export const UNMANAGED_ANNOTATION = 'helmcharts.helm.cattle.io/unmanaged';
+/** Reason of the OS and Kubernetes conditions while only the configuration of the components is reconciled */
+export const VERSION_APPLIED = 'VersionApplied';
+export const LIFECYCLE_MANAGER_CHARTS = ['elemental-lifecycle-manager', 'elemental-lifecycle-manager-crds'];
+/** Longest values text the form takes, in characters: the Release is one object in etcd */
+export const MAX_VALUES_LENGTH = 100000;
+
+export type Values = { [key: string]: any };
+
+export interface ComponentRow {
+  /** Name of the chart as the release manifest and `componentConfiguration` name it */
+  chart: string;
+  /** Name of the HelmChart object */
+  name: string;
+  version: string;
+  namespace: string;
+  /** The Lifecycle Manager's own charts: a change restarts the Lifecycle Manager */
+  lifecycleManager: boolean;
+  /** Values the HelmChart object states: those of the release manifest with the user's on top */
+  effective: Values | null;
+  /** The user's own values in the Release; null when there are none */
+  custom: Values | null;
+  /** Name of the Secret the Release takes values from, '' when none */
+  secret: string;
+}
+
+/** The chart a HelmChart object installs: the last part of an OCI reference, else the chart name. */
+export function chartKey(helmChart: any): string {
+  const chart = `${ helmChart?.spec?.chart || '' }`;
+  const last = chart.includes('/') ? chart.slice(chart.lastIndexOf('/') + 1) : chart;
+
+  return last || `${ helmChart?.metadata?.name || '' }`;
+}
+
+function isMap(v: any): boolean {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function releaseEntries(release: any): any[] {
+  const helm = release?.spec?.componentConfiguration?.helm;
+
+  return Array.isArray(helm) ? helm.filter((e: any) => !!e?.chart) : [];
+}
+
+/**
+ * The charts of the release that are installed and that the Lifecycle Manager upgrades: HelmChart objects
+ * with its label that the Helm controller manages. A chart that only Rancher manages (its upgrade
+ * controller) is not listed: the Lifecycle Manager leaves it alone, and would ignore values for it.
+ */
+export function componentRows(helmCharts: any[] | null | undefined, release: any): ComponentRow[] {
+  const entries = releaseEntries(release);
+
+  return (helmCharts || []).filter((h) => {
+    const meta = h?.metadata || {};
+
+    return !!meta.labels?.[RELEASE_NAME_LABEL] && !(UNMANAGED_ANNOTATION in (meta.annotations || {}));
+  }).map((h) => {
+    const chart = chartKey(h);
+    const entry = entries.find((e) => e.chart === chart);
+
+    return {
+      chart,
+      name:             `${ h.metadata?.name || '' }`,
+      version:          `${ h.spec?.version || '' }`,
+      namespace:        `${ h.spec?.targetNamespace || '' }`,
+      lifecycleManager: LIFECYCLE_MANAGER_CHARTS.includes(chart),
+      effective:        isMap(h.spec?.values) && Object.keys(h.spec.values).length ? h.spec.values : null,
+      custom:           isMap(entry?.values) && Object.keys(entry.values).length ? entry.values : null,
+      secret:           `${ entry?.valuesFrom?.secretRef?.name || '' }`,
+    };
+  }).sort((a, b) => a.chart.localeCompare(b.chart));
+}
+
+export interface ParsedValues {
+  /** The values; null when the text is empty (no own values) or not usable */
+  values: Values | null;
+  /** '' when usable; `yaml` not YAML, `notMap` YAML that is not a mapping, `tooLarge` */
+  error: '' | 'yaml' | 'notMap' | 'tooLarge';
+  /** The parser's message for `yaml` */
+  detail: string;
+}
+
+/**
+ * Values as typed: YAML whose top level is a mapping, as in a chart's values file. Empty text, or only
+ * comments, means "no own values". Only plain YAML is taken (no tags that build other things than data).
+ * Rancher provides js-yaml 4 at run time and the unit tests run with js-yaml 3: only what both have is used.
+ */
+export function parseValues(text: string): ParsedValues {
+  const t = `${ text || '' }`;
+
+  if (t.length > MAX_VALUES_LENGTH) {
+    return {
+      values: null, error: 'tooLarge', detail: ''
+    };
+  }
+  let parsed: any;
+
+  try {
+    // The core schema: plain data only, in js-yaml 3 (where `load` alone would also build functions) and in js-yaml 4
+    parsed = jsyaml.load(t, { schema: jsyaml.CORE_SCHEMA });
+  } catch (e: any) {
+    return {
+      values: null, error: 'yaml', detail: `${ e?.reason || e?.message || e }`.split('\n')[0] + (e?.mark ? ` (line ${ e.mark.line + 1 })` : '')
+    };
+  }
+  if (parsed === undefined || parsed === null) {
+    return {
+      values: null, error: '', detail: ''
+    };
+  }
+  if (!isMap(parsed)) {
+    return {
+      values: null, error: 'notMap', detail: ''
+    };
+  }
+  // What is written is JSON: dates and other non-JSON scalars become what JSON makes of them
+  const values = JSON.parse(JSON.stringify(parsed));
+
+  return {
+    values: Object.keys(values).length ? values : null, error: '', detail: ''
+  };
+}
+
+function sorted(v: any): any {
+  if (Array.isArray(v)) {
+    return v.map(sorted);
+  }
+  if (isMap(v)) {
+    return Object.keys(v).sort().reduce((acc: Values, k) => ({ ...acc, [k]: sorted(v[k]) }), {});
+  }
+
+  return v;
+}
+
+/** Values as YAML with sorted keys, so that the same values always read the same; '' for none. */
+export function valuesText(values: Values | null | undefined): string {
+  if (!isMap(values) || !Object.keys(values as Values).length) {
+    return '';
+  }
+
+  return jsyaml.dump(sorted(values), {
+    schema: jsyaml.CORE_SCHEMA, lineWidth: -1, noRefs: true
+  });
+}
+
+export function sameValues(a: Values | null | undefined, b: Values | null | undefined): boolean {
+  return JSON.stringify(sorted(a || {})) === JSON.stringify(sorted(b || {}));
+}
+
+export interface DiffLine {
+  /** ' ' unchanged, '-' only before, '+' only after */
+  op: ' ' | '-' | '+';
+  text: string;
+}
+
+/** Line difference of two texts (longest common subsequence). Texts too large for it are shown whole. */
+export function diffLines(before: string, after: string): DiffLine[] {
+  const a = before ? before.replace(/\n$/, '').split('\n') : [];
+  const b = after ? after.replace(/\n$/, '').split('\n') : [];
+
+  if (a.length * b.length > 4000000) {
+    return [...a.map((text) => ({ op: '-' as const, text })), ...b.map((text) => ({ op: '+' as const, text }))];
+  }
+  // lcs[i][j]: length of the longest common subsequence of a[i..] and b[j..]
+  const lcs: number[][] = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+    }
+  }
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      out.push({ op: ' ', text: a[i] });
+      i++;
+      j++;
+    } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
+      out.push({ op: '-', text: a[i++] });
+    } else {
+      out.push({ op: '+', text: b[j++] });
+    }
+  }
+  while (i < a.length) {
+    out.push({ op: '-', text: a[i++] });
+  }
+  while (j < b.length) {
+    out.push({ op: '+', text: b[j++] });
+  }
+
+  return out;
+}
+
+/**
+ * The merge patch that gives one chart other values and leaves everything else in the Release as it is:
+ * the version, the registry, and the entries of the other charts. `values` null removes the user's values
+ * of the chart. An entry's other settings (values from a Secret, the upgrade priority) are kept.
+ * A list in a merge patch replaces the whole list, so all entries are sent.
+ */
+export function componentConfigPatch(release: any, chart: string, values: Values | null): any {
+  const clean = (e: any, newValues?: Values | null) => {
+    const out: any = { chart: e.chart };
+    const v = newValues === undefined ? e.values : newValues;
+
+    if (typeof e.priorityUpgrade === 'boolean') {
+      out.priorityUpgrade = e.priorityUpgrade;
+    }
+    if (isMap(v) && Object.keys(v).length) {
+      out.values = v;
+    }
+    // The schema refuses `valuesFrom` without a Secret reference
+    if (e.valuesFrom?.secretRef?.name) {
+      out.valuesFrom = { secretRef: { name: e.valuesFrom.secretRef.name, keys: e.valuesFrom.secretRef.keys || [] } };
+    }
+
+    return out;
+  };
+  const entries = releaseEntries(release);
+  const helm = entries.some((e) => e.chart === chart) ? entries.map((e) => (e.chart === chart ? clean(e, values) : clean(e))) : [...entries.map((e) => clean(e)), clean({ chart }, values)];
+  const kept = helm.filter((e) => Object.keys(e).length > 1);
+
+  return { spec: { componentConfiguration: kept.length ? { helm: kept } : null } };
+}
+
+function cond(release: any, type: string): any {
+  return (release?.status?.conditions || []).find((c: any) => c.type === type);
+}
+
+function observed(release: any): boolean {
+  const gen = release?.metadata?.generation;
+  const seen = release?.status?.observedGeneration;
+
+  return !gen || !seen || seen >= gen;
+}
+
+/**
+ * True when the Lifecycle Manager reconciles the Release for a change of its component configuration
+ * alone: it has marked the OS and Kubernetes phases as having nothing to do.
+ */
+export function componentsOnly(release: any): boolean {
+  return !!release && observed(release) && cond(release, 'OSUpgraded')?.reason === VERSION_APPLIED;
+}
+
+export type ConfigureBlock = '' | 'noRelease' | 'neverApplied' | 'upgradeRunning';
+
+/**
+ * Whether values can be changed now. They can when the cluster has a Release whose version is applied and
+ * nothing is being applied: after an upgrade, after a change of values, and after a change of values that
+ * failed (to correct it). Not without a Release: creating one would start an upgrade to the release the
+ * cluster already runs, and that visits every node.
+ */
+export function configureBlock(release: any): ConfigureBlock {
+  if (!release) {
+    return 'noRelease';
+  }
+  if (!release.status?.version || release.status.version !== release.spec?.version) {
+    // An upgrade to another version is under way or has failed, or no version was ever applied
+    return release.status?.version ? 'upgradeRunning' : 'neverApplied';
+  }
+  if (!observed(release)) {
+    return 'upgradeRunning';
+  }
+  const applied = cond(release, 'Applied');
+
+  return !applied || applied.status === 'True' || applied.reason === 'Failed' ? '' : 'upgradeRunning';
+}
+
+export type ComponentChangeState = 'none' | 'pending' | 'inProgress' | 'failed' | 'applied';
+
+export interface ComponentChange {
+  state: ComponentChangeState;
+  /** What the Lifecycle Manager says: the failure with Helm's error, or the progress */
+  message: string;
+}
+
+const CHART_PHASES = ['LCMUpgraded', 'PriorityHelmChartsUpgraded', 'HelmChartsUpgraded'];
+
+/**
+ * How far the last change of the component configuration is. `none` when the Release's conditions are
+ * those of an upgrade (or there is no Release).
+ */
+export function componentChange(release: any): ComponentChange {
+  if (!release || !observed(release) || !componentsOnly(release)) {
+    return { state: 'none', message: '' };
+  }
+  const applied = cond(release, 'Applied');
+  const phases = CHART_PHASES.map((t) => cond(release, t)).filter((c) => !!c);
+  const failed = phases.find((c) => c.reason === 'Failed');
+
+  if (failed || applied?.reason === 'Failed') {
+    return { state: 'failed', message: `${ failed?.message || applied?.message || '' }` };
+  }
+  if (applied?.status === 'True') {
+    return { state: 'applied', message: `${ cond(release, 'HelmChartsUpgraded')?.message || '' }` };
+  }
+  const active = phases.find((c) => c.reason === 'InProgress');
+
+  return active ? { state: 'inProgress', message: `${ active.message || '' }` } : { state: 'pending', message: '' };
+}
