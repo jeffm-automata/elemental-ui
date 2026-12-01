@@ -107,7 +107,7 @@ export default {
       scheduleTo:      {
         cron: '', retention: 0, s3: false, endpoint: '', bucket: '', folder: '', region: '', skipTlsVerify: false, accessKey: '', secretKey: '', caPem: '', removeCa: false
       },
-      // Jobs of this page that delete a snapshot, and the snapshot whose deletion waits for confirmation
+      // Jobs of this page that delete a snapshot, and the row (node/name/location) whose deletion waits for confirmation
       snapshotDeleteJobs:    [],
       confirmSnapshotDelete: '',
       // HelmChart objects of the workload cluster; null: not read yet or not readable
@@ -2637,7 +2637,7 @@ export default {
                       class="text-muted"
                       data-testid="elemental3-snapshot-deleting"
                     >{{ t('elemental3.snapshots.deleting') }}</span>
-                    <template v-else-if="confirmSnapshotDelete === sn.name">
+                    <template v-else-if="confirmSnapshotDelete === `${ sn.node }/${ sn.name }/${ sn.location }`">
                       <span class="mr-5">{{ t(deletableSnapshots[sn.name].inS3 ? (deletableSnapshots[sn.name].onNode ? 'elemental3.snapshots.deleteConfirmBoth' : 'elemental3.snapshots.deleteConfirmS3') : 'elemental3.snapshots.deleteConfirmNode', { node: deletableSnapshots[sn.name].node }) }}</span>
                       <button
                         type="button"
@@ -2667,7 +2667,7 @@ export default {
                         class="btn btn-sm role-secondary"
                         :disabled="!rancherReady || !!busy || upgradeRunning"
                         data-testid="elemental3-snapshot-delete"
-                        @click="confirmSnapshotDelete = sn.name"
+                        @click="confirmSnapshotDelete = `${ sn.node }/${ sn.name }/${ sn.location }`"
                       >
                         {{ t('elemental3.snapshots.delete') }}
                       </button>
