@@ -136,7 +136,7 @@ Lifecycle Manager (HelmChart objects in `kube-system` of the workload cluster th
 own values. "Edit values" takes YAML, checks that it is a mapping, shows the difference line by line, asks the API
 server and the Lifecycle Manager's webhook with a dry run, and on "Apply" writes one merge patch of the cluster's
 `Release`: `spec.componentConfiguration.helm` with the entry of that chart replaced. Nothing else is written. A
-Lifecycle Manager that knows the reason `VersionApplied` (carried build 0.3.1-e3p.5 or later) then upgrades that chart
+Lifecycle Manager that knows the reason `VersionApplied` (carried build 0.3.1-e3p.7 or later, release 1.37.2-30.1-e3p.10; the two builds before it do not report every refused value) then upgrades that chart
 only; no node is visited. The tab shows the state of the change from the Release's conditions, with Helm's error when
 the chart refuses the values, and the values can then be corrected. Not offered on a cluster without a Release (never
 upgraded through the Lifecycle Manager): creating one would start an upgrade that visits every node.

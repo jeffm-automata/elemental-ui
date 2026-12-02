@@ -317,7 +317,7 @@ elemental3:
     loading: 'Reading the charts…'
     none: 'No chart of the release is managed by the Lifecycle Manager on this cluster yet. That is so until the cluster has been upgraded once.'
     notImported: 'Charts are read from the cluster itself, through Rancher. They appear when Rancher has imported the cluster.'
-    note: 'The charts of the Elemental release that are installed on this cluster and upgraded by the Lifecycle Manager (HelmChart objects in kube-system). Your values are part of the Release object of the cluster (spec.componentConfiguration) and stay with it through upgrades. Needs a Lifecycle Manager that takes other values without a new release version (0.3.1-e3p.5 or later of the carried build).'
+    note: 'The charts of the Elemental release that are installed on this cluster and upgraded by the Lifecycle Manager (HelmChart objects in kube-system). Your values are part of the Release object of the cluster (spec.componentConfiguration) and stay with it through upgrades. Needs a Lifecycle Manager that takes other values without a new release version (0.3.1-e3p.7 or later of the carried build, release 1.37.2-30.1-e3p.10).'
   machines:
     title: Machines
     name: Machine

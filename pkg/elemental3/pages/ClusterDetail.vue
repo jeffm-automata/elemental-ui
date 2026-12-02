@@ -3130,6 +3130,7 @@ export default {
 
     textarea {
       display: block;
+      margin-top: 4px;
       width: 560px;
       max-width: 100%;
       font-family: monospace;
