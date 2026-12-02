@@ -1,0 +1,210 @@
+{
+ "comment": "EtcdRestore objects as the restore controller wrote them in the lab on 2026-12-02 (task RESTORE, cluster e3p-restore-c1; controller source jeffm-automata/cluster-api-provider-rke2 agent/RESTORE-etcd-restore @ 82fec68): b1 succeeded from S3, f1 unknown snapshot name, f2b corrupt snapshot file (failed after the servers were stopped), f3c S3 store down. Unchanged except that the lab's node addresses were replaced by 192.0.2.x.",
+ "items": [
+  {
+   "apiVersion": "etcdrestore.e3p.io/v1alpha1",
+   "kind": "EtcdRestore",
+   "metadata": {
+    "name": "e3p-restore-b1",
+    "namespace": "e3p-t2-4",
+    "creationTimestamp": "2026-12-02T12:09:32Z"
+   },
+   "spec": {
+    "clusterName": "e3p-restore-c1",
+    "snapshotName": "on-demand-e3p-restore-c1-cp-d48hj-1796213326",
+    "source": "s3"
+   },
+   "status": {
+    "agents": [
+     "e3p-restore-c1-md-0-vdmtn-bdtgl"
+    ],
+    "agentsMarked": true,
+    "checkCreated": true,
+    "completedAt": "2026-12-02T12:18:35Z",
+    "conditions": [
+     {
+      "lastTransitionTime": "2026-12-02T12:18:35Z",
+      "message": "restored from on-demand-e3p-restore-c1-cp-d48hj-1796213326 (s3); 4 nodes Ready",
+      "reason": "Restored",
+      "status": "True",
+      "type": "Restored"
+     }
+    ],
+    "id": "a3b355c2f4",
+    "location": "on-demand-e3p-restore-c1-cp-d48hj-1796213326",
+    "message": "restored from on-demand-e3p-restore-c1-cp-d48hj-1796213326 (s3); 4 nodes Ready",
+    "pausedCluster": false,
+    "phase": "Succeeded",
+    "phaseStartedAt": "2026-12-02T12:17:54Z",
+    "servers": [
+     {
+      "ip": "192.0.2.176",
+      "name": "e3p-restore-c1-cp-62rhh",
+      "result": "ok",
+      "role": "joiner"
+     },
+     {
+      "ip": "192.0.2.152",
+      "name": "e3p-restore-c1-cp-d48hj",
+      "result": "ok",
+      "role": "init"
+     },
+     {
+      "ip": "192.0.2.156",
+      "name": "e3p-restore-c1-cp-xl5lh",
+      "result": "ok",
+      "role": "joiner"
+     }
+    ],
+    "source": "s3",
+    "startedAt": "2026-12-02T12:10:47Z"
+   }
+  },
+  {
+   "apiVersion": "etcdrestore.e3p.io/v1alpha1",
+   "kind": "EtcdRestore",
+   "metadata": {
+    "name": "e3p-restore-f1",
+    "namespace": "e3p-t2-4",
+    "creationTimestamp": "2026-12-02T10:51:21Z"
+   },
+   "spec": {
+    "clusterName": "e3p-restore-c1",
+    "snapshotName": "on-demand-does-not-exist-123",
+    "source": "auto"
+   },
+   "status": {
+    "completedAt": "2026-12-02T10:51:31Z",
+    "conditions": [
+     {
+      "lastTransitionTime": "2026-12-02T10:51:31Z",
+      "message": "the cluster lists no snapshot named \"on-demand-does-not-exist-123\" for source \"auto\" (1 snapshots listed). Nothing on the cluster was changed.",
+      "reason": "Failed",
+      "status": "False",
+      "type": "Restored"
+     }
+    ],
+    "id": "6c0daf3e98",
+    "message": "the cluster lists no snapshot named \"on-demand-does-not-exist-123\" for source \"auto\" (1 snapshots listed). Nothing on the cluster was changed.",
+    "pausedCluster": false,
+    "phase": "Failed",
+    "phaseStartedAt": "2026-12-02T10:51:25Z"
+   }
+  },
+  {
+   "apiVersion": "etcdrestore.e3p.io/v1alpha1",
+   "kind": "EtcdRestore",
+   "metadata": {
+    "name": "e3p-restore-f2b",
+    "namespace": "e3p-t2-4",
+    "creationTimestamp": "2026-12-02T12:25:40Z"
+   },
+   "spec": {
+    "clusterName": "e3p-restore-c1",
+    "snapshotName": "on-demand-e3p-corrupt-1796214000",
+    "source": "local",
+    "timeouts": {
+     "joinSeconds": 240,
+     "peerSeconds": 60,
+     "resetSeconds": 180
+    }
+   },
+   "status": {
+    "agents": [
+     "e3p-restore-c1-md-0-vdmtn-bdtgl"
+    ],
+    "checkCreated": true,
+    "completedAt": "2026-12-02T12:32:23Z",
+    "conditions": [
+     {
+      "lastTransitionTime": "2026-12-02T12:32:23Z",
+      "message": "the restore did not happen: e3p-restore-c1-cp-d48hj: failed: level=fatal msg=\"Error: starting kubernetes: failed to start cluster: start managed database: snapshot missing hash but --skip-hash-check=false\"; the etcd directory from before was put back and rke2-server started again. The cluster runs with the data from before.",
+      "reason": "Failed",
+      "status": "False",
+      "type": "Restored"
+     }
+    ],
+    "id": "a92f001413",
+    "location": "/var/lib/rancher/rke2/server/db/snapshots/on-demand-e3p-corrupt-1796214000",
+    "message": "the restore did not happen: e3p-restore-c1-cp-d48hj: failed: level=fatal msg=\"Error: starting kubernetes: failed to start cluster: start managed database: snapshot missing hash but --skip-hash-check=false\"; the etcd directory from before was put back and rke2-server started again. The cluster runs with the data from before.",
+    "pausedCluster": false,
+    "phase": "Failed",
+    "phaseStartedAt": "2026-12-02T12:26:33Z",
+    "servers": [
+     {
+      "ip": "192.0.2.176",
+      "name": "e3p-restore-c1-cp-62rhh",
+      "role": "joiner"
+     },
+     {
+      "ip": "192.0.2.152",
+      "name": "e3p-restore-c1-cp-d48hj",
+      "result": "failed: level=fatal msg=\"Error: starting kubernetes: failed to start cluster: start managed database: snapshot missing hash but --skip-hash-check=false\"; the etcd directory from before was put back and rke2-server started again",
+      "role": "init"
+     },
+     {
+      "ip": "192.0.2.156",
+      "name": "e3p-restore-c1-cp-xl5lh",
+      "role": "joiner"
+     }
+    ],
+    "source": "local",
+    "startedAt": "2026-12-02T12:26:33Z"
+   }
+  },
+  {
+   "apiVersion": "etcdrestore.e3p.io/v1alpha1",
+   "kind": "EtcdRestore",
+   "metadata": {
+    "name": "e3p-restore-f3c",
+    "namespace": "e3p-t2-4",
+    "creationTimestamp": "2026-12-02T12:24:14Z"
+   },
+   "spec": {
+    "clusterName": "e3p-restore-c1",
+    "snapshotName": "on-demand-e3p-restore-c1-cp-d48hj-1796213326",
+    "source": "s3"
+   },
+   "status": {
+    "agents": [
+     "e3p-restore-c1-md-0-vdmtn-bdtgl"
+    ],
+    "checkCreated": true,
+    "completedAt": "2026-12-02T12:24:39Z",
+    "conditions": [
+     {
+      "lastTransitionTime": "2026-12-02T12:24:39Z",
+      "message": "the S3 store could not be listed from e3p-restore-c1-cp-d48hj (rke2 etcd-snapshot ls ended with 1): time=\"2026-12-02T12:24:30Z\" level=fatal msg=\"Error: see server log for details: Internal error occurred: etcd-snapshot error ID 27931\" \"etcd-snapshot error ID 27931: Get \\\"https://192.0.2.168:9000/snapshots/?delimiter=&encoding-type=url&fetch-owner=true&list-type=2&prefix=e3p-restore-c1\\\": dial tcp 192.0.2.168:9000: connect: connection refused\". Nothing on the cluster was changed.",
+      "reason": "Failed",
+      "status": "False",
+      "type": "Restored"
+     }
+    ],
+    "id": "d01ecb89e6",
+    "location": "on-demand-e3p-restore-c1-cp-d48hj-1796213326",
+    "message": "the S3 store could not be listed from e3p-restore-c1-cp-d48hj (rke2 etcd-snapshot ls ended with 1): time=\"2026-12-02T12:24:30Z\" level=fatal msg=\"Error: see server log for details: Internal error occurred: etcd-snapshot error ID 27931\" \"etcd-snapshot error ID 27931: Get \\\"https://192.0.2.168:9000/snapshots/?delimiter=&encoding-type=url&fetch-owner=true&list-type=2&prefix=e3p-restore-c1\\\": dial tcp 192.0.2.168:9000: connect: connection refused\". Nothing on the cluster was changed.",
+    "pausedCluster": false,
+    "phase": "Failed",
+    "phaseStartedAt": "2026-12-02T12:24:18Z",
+    "servers": [
+     {
+      "ip": "192.0.2.176",
+      "name": "e3p-restore-c1-cp-62rhh",
+      "role": "joiner"
+     },
+     {
+      "ip": "192.0.2.152",
+      "name": "e3p-restore-c1-cp-d48hj",
+      "role": "init"
+     },
+     {
+      "ip": "192.0.2.156",
+      "name": "e3p-restore-c1-cp-xl5lh",
+      "role": "joiner"
+     }
+    ],
+    "source": "s3"
+   }
+  }
+ ]
+}

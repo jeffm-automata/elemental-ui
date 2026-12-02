@@ -66,6 +66,7 @@ elemental3:
     configuring: Applying chart values
     error: Error
     deleting: Deleting
+    restoring: Restoring
   endpoint:
     loadBalancer: 'Control plane address: assigned by Harvester (a load balancer in the VM namespace, address by DHCP). The cluster page shows it after creation.'
     denied: 'Your Harvester account may not create and delete load balancers in namespace {namespace}, so the Harvester provider cannot create the one for the control plane. Ask for that right (loadbalancers.loadbalancer.harvesterhci.io: create, delete), or use a fixed address below.'
@@ -270,7 +271,77 @@ elemental3:
     notReady: Not ready
     none: No snapshots yet.
     notImported: 'Snapshots are read from the cluster itself, through Rancher. They appear when Rancher has imported the cluster.'
-    note: 'Snapshots RKE2 has recorded in the cluster (etcdsnapshotfiles.k3s.cattle.io). Snapshot now runs one Job in kube-system that calls rke2 etcd-snapshot save on a control plane node; Delete, offered for snapshots taken with Snapshot now, runs one that calls rke2 etcd-snapshot delete. Restoring a snapshot is not offered here.'
+    note: 'Snapshots RKE2 has recorded in the cluster (etcdsnapshotfiles.k3s.cattle.io). Snapshot now runs one Job in kube-system that calls rke2 etcd-snapshot save on a control plane node; Delete, offered for snapshots taken with Snapshot now, runs one that calls rke2 etcd-snapshot delete. Restore asks a controller on the management cluster to roll the cluster back to the snapshot (one EtcdRestore object).'
+  restore:
+    action: Restore
+    pageBanner: 'This cluster is being restored to snapshot {snapshot} ({phase}). Its API is away for several minutes; the progress is on the Snapshots tab.'
+    running: 'Restoring to snapshot {snapshot} ({source})'
+    source:
+      local: file on a control plane node
+      s3: object in the S3 bucket
+    phase:
+      requested: requested
+      Validating: 'Checks: every control plane node is Ready and the snapshot can be read. Nothing is changed yet.'
+      Arming: 'Every node is prepared and waits. Nothing is stopped yet.'
+      Restoring: 'RKE2 stops on the control plane nodes; one restores etcd, the others join it again. The API is away.'
+      Verifying: 'etcd is restored. Waiting for every node; the RKE2 agent on the worker nodes is restarted.'
+    server: Control plane node
+    role: Part
+    roles:
+      init: restores the snapshot
+      joiner: joins again
+    result: Result
+    noReport: no report yet
+    runningNote: 'Request {name}, made {requested}, {elapsed} ago. The progress is read from the management cluster: it stays visible while the API of this cluster is away, and after this page is closed or loaded again.'
+    stoppedAt: 'The servers were told to stop at {time}.'
+    agents: '{count, plural, =1 {1 worker node restarts} other {# worker nodes restart}} the RKE2 agent.'
+    notPickedUp: 'The restore controller has not answered this request yet. If this stays, it is not running or not enabled for namespace {namespace}: ask the administrator of the management cluster. Nothing on the cluster is changed before the controller answers. (Object: etcdrestores.etcdrestore.e3p.io {name}.)'
+    withdraw: Withdraw this request
+    withdrawFailed: 'The request could not be withdrawn: {error}'
+    listAway: 'The list of snapshots is read from the cluster itself. It comes back when the restore is over.'
+    final:
+      succeeded: 'Restored to snapshot {snapshot} ({source}).'
+      failed: 'The restore to snapshot {snapshot} ({source}) failed.'
+    finalTimes: ' Requested {requested}, ended {completed} ({duration}).'
+    outcome:
+      unchanged: 'Nothing on the cluster was changed: it failed before any server was stopped.'
+      dataFromBefore: 'The old data is back: the cluster runs with the data it had before the attempt.'
+      restoredIncomplete: 'etcd WAS restored from the snapshot, but not every node came back. Look at the nodes before anything else.'
+      unknown: 'The controller did not say which data the cluster runs with now. Look at the cluster before another attempt.'
+    history: Restore request
+    requestedAt: Requested
+    endedAt: Ended
+    blocked: 'Restore is not offered now: {why}'
+    failedToStart: 'The restore was not started: {error}'
+    block:
+      noController: 'Restoring a snapshot is not available on this Rancher: no restore controller is installed on the management cluster (it does not serve etcdrestores.etcdrestore.e3p.io). Its administrator can install one.'
+      noRight: 'Restoring a snapshot is not available to your account. Missing right on the management cluster: {right}.'
+      restoreRunning: 'A restore of this cluster is running.'
+      controlPlaneLost: 'No control plane machine of this cluster is healthy ({healthy} of {total}). The restore offered here needs the API of the cluster and every control plane node, so it cannot be used now. Restoring a cluster after the loss of its whole control plane is separate work in progress and is not offered on this page.'
+      notReachable: 'Rancher does not reach the API of the cluster. A restore needs it to start.'
+      serversNotReady: 'Control plane node {nodes} is not Ready. This restore needs every control plane node: replace the machine first.'
+      paused: 'The Cluster object is paused (spec.paused), and not by a restore.'
+      upgradeRunning: 'An upgrade is running.'
+      configuring: 'Chart values are being applied.'
+      rollout: 'Machines are being created, replaced or deleted ({what}).'
+      snapshotJob: 'A snapshot is being taken or deleted.'
+    row:
+      badName: 'The name of this snapshot cannot be passed to the restore.'
+      notReady: 'RKE2 does not report this snapshot as usable.'
+      nodeGone: 'Node {node}, which held this file, is no longer part of the cluster. A copy in an S3 bucket has a row of its own.'
+      beforeUpgrade: 'Taken before the last upgrade of the cluster ({time}). A restore across an upgrade has not been tested and is not offered: the restored data would name the release from before, while the nodes keep the release they run.'
+    confirm:
+      title: 'Restore cluster {cluster} to snapshot {snapshot}?'
+      fromNode: 'Snapshot taken {created}; restored from the file on control plane node {node}.'
+      fromS3: 'Snapshot taken {created}; restored from the object in the S3 bucket ({location}).'
+      lost: 'Everything written to the cluster after {created} is lost. Workloads, configuration and secrets that were created, changed or deleted since then return to what they were at that time.'
+      apiAway: 'The API of the cluster is away for several minutes. Pods that run keep running, but nothing can be deployed or changed meanwhile, and Rancher shows the cluster as unavailable.'
+      restarts: 'RKE2 is stopped and started again on every control plane node, and the RKE2 agent is restarted on every worker node. No machine is replaced.'
+      measured: 'Measured in the lab on a cluster with 3 control plane nodes and 1 worker: 7 to 11 minutes from the request to the end, 2 to 3 of them without API (single samples).'
+      ifItFails: 'A restore cannot be stopped from this page once the servers have been told to stop. If it fails after that, the control plane nodes start again with the data they had; in the worst case that takes about 26 minutes without API.'
+      type: 'To confirm, type the name of the cluster ({cluster}):'
+      apply: Restore the cluster to this snapshot
+    note: 'Before Restore is offered this page checks, each time it refreshes: no other restore of the cluster runs (EtcdRestore objects of the namespace); Rancher reaches the cluster and every control plane node is Ready; no upgrade and no change of chart values runs (the Release of the cluster); no machine is being created, replaced or deleted (control plane and worker pool objects, Machines); the Cluster is not paused; no snapshot Job of this page runs. The controller checks the nodes and the snapshot again before it changes anything. Only with the control plane intact; a snapshot older than the last upgrade is not offered.'
   components:
     title: Chart values
     chart: Chart

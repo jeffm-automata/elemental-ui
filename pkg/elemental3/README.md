@@ -105,7 +105,7 @@ in `lib/manage.ts`. x86-64 only, tried on Harvester VMs only.
 Snapshots that exist only as files on control plane nodes are deleted when those machines are replaced (a schedule
 change, a certificate rotation): seen in the lab, and the two forms say how many would be lost (since 0.6.2).
 
-Not built: restoring a snapshot, certificate expiry dates read from the certificates, rotation in place, labels and size of the control plane
+Not built: certificate expiry dates read from the certificates, rotation in place, labels and size of the control plane
 pool, chart values.
 
 ## Layout
@@ -119,6 +119,7 @@ pool, chart values.
 - `lib/release.ts`: the release, upgrade phases, pre-flight, readiness, running versions (no dependencies)
 - `lib/catalog.ts`: the release catalog and the fallback when there is none (no dependencies)
 - `lib/manage.ts`: automatic replacement, node labels, certificate rotation, snapshots (no dependencies)
+- `lib/restore.ts`: the restore request, what is shown of its status, when it is offered (no dependencies)
 
 ## Build, lint, test
 
@@ -148,3 +149,32 @@ upgraded through the Lifecycle Manager): creating one would start an upgrade tha
 `rke2 etcd-snapshot delete <name>` on the node that has the file; RKE2 removes the file and, with an S3 target, the
 object. Scheduled snapshots are not offered for deletion: retention removes them.
 
+## Restore from a snapshot (0.7.4)
+
+**Restore** on a row of the Snapshots tab (a file on a control plane node, or an object in the S3 bucket). The page
+writes ONE object on the management cluster, `EtcdRestore` (`etcdrestore.e3p.io/v1alpha1`) in the namespace of the
+Cluster, with `clusterName`, `snapshotName` and `source` (`local` for a file row, `s3` for a bucket row). A restore
+controller on the management cluster does the work (`jeffm-automata/cluster-api-provider-rke2`,
+`exp/etcdrestore`); the extension contains no restore logic. Everything the page knows about the object is in
+`lib/restore.ts`.
+
+- **Confirmation**: says what is lost, that the API is away for minutes, what is restarted and what a failure costs;
+  the name of the cluster has to be typed.
+- **Progress**: phase, message and per-server results from the object's status, read from the management cluster,
+  so it stays visible while the API of the cluster is away and after the page is loaded again. The end is the
+  backend's `Succeeded` or `Failed` with its message. For a failure the page says what the backend says about the
+  data: nothing was changed, the old data is back, or etcd was restored but not every node came back; when the
+  backend says none of these, the page says that it did not say.
+- **Offered only** with the control plane intact. Checked at every refresh: no other restore of the cluster runs;
+  Rancher reaches the cluster; every control plane node is Ready; no upgrade and no change of chart values runs;
+  no machine is being created, replaced or deleted; the Cluster is not paused; no snapshot Job of the page runs.
+  Per row: the file's node is still part of the cluster, RKE2 reports the snapshot usable, and the snapshot is not
+  older than the last upgrade (the restored data would name the release from before; not tested, so not offered.
+  After a change of chart values that followed a second upgrade only the first upgrade is still known to the page).
+- **Not shown**, with the reason in a banner, when the management cluster does not serve the API (no controller) or
+  the account may not create the object in the namespace. When no control plane machine is healthy the page says
+  that this restore cannot be used; a restore after the loss of the whole control plane is not part of this page.
+- A request that the controller does not answer within 90 seconds is reported as such and can be withdrawn (the
+  object is deleted; nothing has been changed by it).
+- While a restore runs the cluster's badge reads "Restoring", and Snapshot now, Delete, Change schedule, Upgrade and
+  Rotate certificates are disabled.

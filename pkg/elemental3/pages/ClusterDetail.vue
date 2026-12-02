@@ -30,6 +30,10 @@ import {
 import {
   HELM_CHARTS_PATH, componentChange, componentConfigPatch, componentRows, componentsOnly, configureBlock, diffLines, parseValues, sameValues, valuesText
 } from '../lib/components';
+import {
+  RESTORE_API, RESTORE_PHASES, confirmed, controlPlaneHealth, durationText, lastUpgradeTime, notPickedUp, restoreBlock, restoreHidden, restoreRequest, restoreViews,
+  rolloutRunning, rowBlock, runningRestore, secondsBetween, serversNotReady
+} from '../lib/restore';
 import { LIST_ROUTE, BLANK_CLUSTER } from '../product';
 
 const MGMT_API = '/k8s/clusters/local';
@@ -50,7 +54,7 @@ function httpStatus(e) {
  * pool, the deletion of a worker Machine, new machine and bootstrap templates with the pool's reference
  * to them, the pool's MachineHealthCheck, the rotation request and the snapshot schedule on the pool
  * objects, the cluster's one Release (for an upgrade, and for the values of its charts), a Job that takes
- * or deletes a snapshot, and the deletion of the Cluster. Everything else is done by the controllers. Kubeconfig, members and projects are Rancher's own functions.
+ * or deletes a snapshot, the one EtcdRestore object that asks for a restore from a snapshot, and the deletion of the Cluster. Everything else is done by the controllers. Kubeconfig, members and projects are Rancher's own functions.
  */
 export default {
   name: 'Elemental3ClusterDetail',
@@ -110,6 +114,16 @@ export default {
       // Jobs of this page that delete a snapshot, and the row (node/name/location) whose deletion waits for confirmation
       snapshotDeleteJobs:    [],
       confirmSnapshotDelete: '',
+      // EtcdRestore objects of the namespace (management cluster); null: not read yet or not readable
+      restores:              null,
+      // 'served' | 'absent' (the API answers 404: no restore controller) | 'denied' (403); undefined: not read yet
+      restoreApi:            undefined,
+      restoreReadError:      '',
+      // true / false: the user may create restore objects here; null: could not be asked; undefined: not asked yet
+      canRestore:            undefined,
+      // Row (node/name/location) whose restore waits for confirmation, and the cluster name typed to confirm
+      confirmRestore:        '',
+      restoreTyped:          '',
       // HelmChart objects of the workload cluster; null: not read yet or not readable
       helmCharts:            null,
       helmChartsError:       '',
@@ -235,6 +249,10 @@ export default {
     state() {
       const s = clusterState(this.objects);
 
+      // A restore stops and starts every server: neither provisioning nor an error
+      if (this.activeRestore && s !== 'deleting') {
+        return 'restoring';
+      }
       // An upgrade restarts the control plane, and Rancher loses the cluster for minutes: that is not provisioning
       if (this.upgradeRunning && s !== 'deleting') {
         // A change of chart values restarts no node: it is not an upgrade
@@ -457,6 +475,103 @@ export default {
       return !!this.scheduleTo.s3 && (!!this.caTyped || (!!this.scheduleTo.removeCa && !!this.schedule.s3CaSecret));
     },
 
+    // ---- restore from a snapshot ----
+
+    /** The restores of this cluster, newest first */
+    restoreList() {
+      return restoreViews(this.restores, this.name);
+    },
+
+    /** The restore that runs now, if any */
+    activeRestore() {
+      return runningRestore(this.restoreList);
+    },
+
+    /** The newest restore that has ended; shown until the next one */
+    lastRestore() {
+      return this.activeRestore ? undefined : this.restoreList[0];
+    },
+
+    /** The running restore has had no status for too long: the controller does not act on it */
+    restoreNotPickedUp() {
+      return notPickedUp(this.activeRestore, this.lastRefresh ? Date.parse(this.lastRefresh) : Date.now());
+    },
+
+    /** "3 min 20 s" since the request of the running restore, as of the last refresh */
+    restoreElapsed() {
+      return this.activeRestore ? durationText(secondsBetween(this.activeRestore.requested, this.lastRefresh)) : '';
+    },
+
+    controlPlaneHealth() {
+      return controlPlaneHealth(this.machines, this.controlPlane);
+    },
+
+    /** Everything the page looks at before it offers a restore (lib/restore.ts, restoreBlock) */
+    restoreFacts() {
+      const jobRunning = this.snapshotJob?.state === 'running' || Object.values(this.snapshotDeleteStates).includes('running');
+
+      return {
+        api:                this.restoreApi,
+        canCreate:          this.canRestore,
+        restoreRunning:     !!this.activeRestore,
+        reachable:          this.rancherReady,
+        health:             this.controlPlaneHealth,
+        serversNotReady:    serversNotReady(this.nodes),
+        paused:             this.cluster?.spec?.paused === true,
+        upgradeRunning:     this.upgradeRunning,
+        configuring:        this.configuring,
+        rollout:            rolloutRunning(this.controlPlane, this.machineDeployments, this.machines),
+        snapshotJobRunning: jobRunning,
+      };
+    },
+
+    /** Why no restore can be started now ('' when one can) */
+    restoreBlock() {
+      return restoreBlock(this.restoreFacts);
+    },
+
+    restoreHidden() {
+      return restoreHidden(this.restoreBlock);
+    },
+
+    /** The reason as a sentence */
+    restoreBlockText() {
+      const b = this.restoreBlock;
+
+      if (!b || b === 'unknown') {
+        return '';
+      }
+
+      return this.t(`elemental3.restore.block.${ b }`, {
+        right:   rightText(RESTORE_API, this.restoreApi === 'denied' ? 'list' : 'create', this.namespace),
+        healthy: this.controlPlaneHealth?.healthy || 0,
+        total:   this.controlPlaneHealth?.total || 0,
+        nodes:   (this.restoreFacts.serversNotReady || []).join(', '),
+        what:    this.restoreFacts.rollout,
+      }, true);
+    },
+
+    /** When the cluster last changed its release; '' when it never did */
+    upgradedAt() {
+      return lastUpgradeTime(this.release);
+    },
+
+    /** Per row of the snapshot list (node/name/location): why that snapshot cannot be restored, '' when it can */
+    restoreRowBlocks() {
+      const names = this.nodes ? this.nodes.map((n) => n.metadata?.name || '') : null;
+
+      return this.snapshotList.reduce((acc, sn) => ({ ...acc, [this.snapshotKey(sn)]: rowBlock(sn, names, this.upgradedAt) }), {});
+    },
+
+    /** The row whose restore waits for confirmation */
+    restoreCandidate() {
+      return this.confirmRestore ? this.snapshotList.find((sn) => this.snapshotKey(sn) === this.confirmRestore) : undefined;
+    },
+
+    restoreConfirmed() {
+      return confirmed(this.restoreTyped, this.name);
+    },
+
     /** The newest snapshot Job of this page, with its state */
     snapshotJob() {
       const jobs = [...this.snapshotJobs].sort((a, b) => `${ b.metadata?.creationTimestamp }`.localeCompare(`${ a.metadata?.creationTimestamp }`));
@@ -660,12 +775,12 @@ export default {
     },
 
     canUpgrade() {
-      return !!this.target && !this.busy && preflightPassed(this.preflightChecks);
+      return !!this.target && !this.busy && !this.activeRestore && preflightPassed(this.preflightChecks);
     },
 
     /** True while a control is disabled for lack of a right: only then are the rights asked again */
     rightsIncomplete() {
-      return !this.can.scaleWorkers || !this.can.scaleControlPlane || !this.can.deleteCluster;
+      return !this.can.scaleWorkers || !this.can.scaleControlPlane || !this.can.deleteCluster || (this.restoreApi === 'served' && this.canRestore !== true);
     },
 
     upgradeRunning() {
@@ -685,6 +800,15 @@ export default {
     rancherReady(neu, old) {
       if (neu && !old) {
         this.loadWorkload();
+      }
+    },
+
+    /** A restore has ended: what the page read from the cluster before is from another time */
+    activeRestore(neu, old) {
+      if (old && !neu) {
+        this.snapshotsRead = 0;
+        this.helmChartsRead = 0;
+        this.readinessRead = 0;
       }
     },
   },
@@ -787,10 +911,32 @@ export default {
       this.healthChecks = checks ? (checks.items || []) : null;
       this.machines = machines;
       this.events = events;
+      // The restore objects live on the management cluster: they are read also while the cluster's API is away
+      await this.loadRestores();
       this.lastRefresh = new Date().toISOString();
 
       if (this.rancherReady) {
         await this.loadWorkload();
+      }
+    },
+
+    /** The EtcdRestore objects of the namespace. 404: no restore controller is installed; 403: not this user's to read. */
+    async loadRestores() {
+      try {
+        this.restores = (await this.mgmt('get', collectionPath(RESTORE_API, this.namespace)))?.items || [];
+        this.restoreApi = 'served';
+        this.restoreReadError = '';
+      } catch (e) {
+        const status = httpStatus(e);
+
+        if (status === 404 || status === 403) {
+          this.restores = null;
+          this.restoreApi = status === 404 ? 'absent' : 'denied';
+          this.restoreReadError = '';
+        } else {
+          // Any other failure says nothing about the backend: what was read before stays
+          this.restoreReadError = errorText(e);
+        }
       }
     },
 
@@ -945,7 +1091,7 @@ export default {
       const mdName = this.machineDeployments[0]?.metadata?.name;
       const cpName = this.cluster.spec?.controlPlaneRef?.name;
       const workerMachine = (this.machines || []).find((m) => !('cluster.x-k8s.io/control-plane' in (m.metadata?.labels || {})))?.metadata?.name;
-      const [md, cp, del, rm, tpl, mhc, boot] = await Promise.all([
+      const [md, cp, del, rm, tpl, mhc, boot, restore] = await Promise.all([
         mdName ? this.review(MGMT_API, API.md, 'patch', mdName) : Promise.resolve(null),
         this.review(MGMT_API, API.controlPlane, 'patch', cpName),
         this.review(MGMT_API, API.cluster, 'delete', this.name),
@@ -953,7 +1099,10 @@ export default {
         this.review(MGMT_API, API.infraMachine, 'create'),
         this.review(MGMT_API, MHC_API, 'create'),
         this.review(MGMT_API, API.bootstrap, 'create'),
+        this.review(MGMT_API, RESTORE_API, 'create'),
       ]);
+
+      this.canRestore = restore;
 
       this.can = {
         scaleWorkers:      md === true,
@@ -1209,6 +1358,9 @@ export default {
       if (this.upgradeRunning) {
         return this.t('elemental3.pools.notDuringUpgrade');
       }
+      if (this.activeRestore) {
+        return this.t('elemental3.restore.block.restoreRunning');
+      }
       if (this.templatesBehind) {
         return this.t('elemental3.certificates.templatesBehind');
       }
@@ -1370,6 +1522,105 @@ export default {
       this.busy = '';
     },
 
+    // ---- restore from a snapshot ----
+
+    snapshotKey(sn) {
+      return `${ sn.node }/${ sn.name }/${ sn.location }`;
+    },
+
+    /** What a phase of the backend means; '' for a phase this page does not know */
+    restorePhaseText(phase) {
+      return RESTORE_PHASES.includes(phase) ? this.t(`elemental3.restore.phase.${ phase }`, {}, true) : '';
+    },
+
+    restoreRoleText(role) {
+      return ['init', 'joiner'].includes(role) ? this.t(`elemental3.restore.roles.${ role }`) : role;
+    },
+
+    restoreDuration(r) {
+      return durationText(secondsBetween(r.requested, r.completed));
+    },
+
+    /** Why the Restore button of a row is disabled, as a sentence; '' when it is not */
+    restoreRowText(sn) {
+      const row = this.restoreRowBlocks[this.snapshotKey(sn)];
+
+      if (row) {
+        return this.t(`elemental3.restore.row.${ row }`, { node: sn.node, time: this.short(this.upgradedAt) }, true);
+      }
+
+      return this.restoreBlockText;
+    },
+
+    openRestore(sn) {
+      this.confirmRestore = this.snapshotKey(sn);
+      this.restoreTyped = '';
+      this.confirmSnapshotDelete = '';
+    },
+
+    closeRestore() {
+      this.confirmRestore = '';
+      this.restoreTyped = '';
+    },
+
+    /**
+     * Restore: one EtcdRestore object in the cluster's namespace on the management cluster. The controller
+     * there does everything else. Before it is written the restore objects are read again, so that a restore
+     * somebody else started a moment ago is seen.
+     */
+    async startRestore() {
+      const sn = this.restoreCandidate;
+
+      if (this.busy || !sn || !this.restoreConfirmed) {
+        return;
+      }
+      this.busy = 'restore';
+      this.actionError = '';
+      try {
+        await this.loadRestores();
+        if (this.restoreBlock || this.restoreRowBlocks[this.snapshotKey(sn)]) {
+          this.actionError = this.t('elemental3.restore.failedToStart', { error: this.restoreRowText(sn) }, true);
+        } else {
+          await this.mgmt('post', collectionPath(RESTORE_API, this.namespace), restoreRequest(this.name, this.namespace, sn, Date.now().toString(36)));
+          this.closeRestore();
+          await this.loadRestores();
+        }
+      } catch (e) {
+        const status = httpStatus(e);
+
+        if (status === 403 || status === 404) {
+          // The right or the controller went away since the page asked: say that, not the raw answer
+          this.canRestore = status === 403 ? false : this.canRestore;
+          this.restoreApi = status === 404 ? 'absent' : this.restoreApi;
+          this.actionError = this.t('elemental3.restore.failedToStart', { error: this.restoreBlockText }, true);
+        } else {
+          this.actionError = this.t('elemental3.restore.failedToStart', { error: errorText(e) }, true);
+        }
+      }
+      this.busy = '';
+    },
+
+    /**
+     * Withdraw a request the controller never answered: the object is deleted. Offered only while the object has
+     * no status at all, so nothing on the cluster has been changed by it.
+     */
+    async withdrawRestore() {
+      const r = this.activeRestore;
+
+      if (this.busy || !r || r.state !== 'requested') {
+        return;
+      }
+      this.busy = 'restore';
+      this.actionError = '';
+      try {
+        await this.mgmt('delete', objectPath(RESTORE_API, this.namespace, r.name));
+        await this.loadRestores();
+      } catch (e) {
+        this.actionError = this.t('elemental3.restore.withdrawFailed', { error: errorText(e) }, true);
+      }
+      this.busy = '';
+    },
+
     // ---- values of the charts of the release ----
 
     openValues(component) {
@@ -1502,7 +1753,7 @@ export default {
 
     stateColor(state) {
       return {
-        done: 'bg-success', ready: 'bg-success', applied: 'bg-success', active: 'bg-info', provisioning: 'bg-info', upgrading: 'bg-info', configuring: 'bg-info', inProgress: 'bg-info', pending: 'bg-info', error: 'bg-error', failed: 'bg-error', deleting: 'bg-warning'
+        done: 'bg-success', ready: 'bg-success', applied: 'bg-success', succeeded: 'bg-success', ok: 'bg-success', active: 'bg-info', running: 'bg-info', requested: 'bg-info', provisioning: 'bg-info', upgrading: 'bg-info', configuring: 'bg-info', restoring: 'bg-warning', inProgress: 'bg-info', pending: 'bg-info', error: 'bg-error', failed: 'bg-error', deleting: 'bg-warning'
       }[state] || 'bg-darker';
     },
 
@@ -1681,6 +1932,12 @@ export default {
         color="warning"
         data-testid="elemental3-detail-deleting"
         :label="t('elemental3.detail.deleting')"
+      />
+      <Banner
+        v-if="activeRestore"
+        color="warning"
+        data-testid="elemental3-detail-restoring"
+        :label="t('elemental3.restore.pageBanner', { snapshot: activeRestore.snapshot, phase: activeRestore.phase || t('elemental3.restore.phase.requested') })"
       />
       <Banner
         v-for="(p, i) in problemList"
@@ -2482,8 +2739,8 @@ export default {
               <button
                 type="button"
                 class="btn btn-sm role-secondary ml-10"
-                :disabled="!can.scaleControlPlane || !!busy || upgradeRunning || !controlPlane"
-                :title="can.scaleControlPlane ? (upgradeRunning ? t('elemental3.pools.notDuringUpgrade') : '') : t('elemental3.snapshots.cannotSchedule')"
+                :disabled="!can.scaleControlPlane || !!busy || upgradeRunning || !!activeRestore || !controlPlane"
+                :title="can.scaleControlPlane ? (upgradeRunning ? t('elemental3.pools.notDuringUpgrade') : (activeRestore ? t('elemental3.restore.block.restoreRunning') : '')) : t('elemental3.snapshots.cannotSchedule')"
                 data-testid="elemental3-snapshot-schedule-edit"
                 @click="openSchedule"
               >
@@ -2611,7 +2868,7 @@ export default {
             <button
               type="button"
               class="btn btn-sm role-secondary"
-              :disabled="!rancherReady || !!busy || upgradeRunning || (snapshotJob && snapshotJob.state === 'running')"
+              :disabled="!rancherReady || !!busy || upgradeRunning || !!activeRestore || (snapshotJob && snapshotJob.state === 'running')"
               data-testid="elemental3-snapshot-now"
               @click="snapshotNow"
             >
@@ -2624,8 +2881,150 @@ export default {
               :data-state="snapshotJob.state"
             >{{ t(`elemental3.snapshots.job.${ snapshotJob.state }`, { name: snapshotJob.name }) }}</span>
           </div>
+          <!-- Restore from a snapshot: what cannot be done and why, the restore that runs, the last result -->
           <Banner
-            v-if="!rancherReady"
+            v-if="restoreBlock === 'noController' || restoreBlock === 'noRight'"
+            color="info"
+            data-testid="elemental3-restore-unavailable"
+            :data-reason="restoreBlock"
+            :label="restoreBlockText"
+          />
+          <Banner
+            v-else-if="restoreBlock === 'controlPlaneLost'"
+            color="error"
+            data-testid="elemental3-restore-control-plane-lost"
+            :label="restoreBlockText"
+          />
+          <section
+            v-if="activeRestore"
+            class="e3-panel e3-restore"
+            data-testid="elemental3-restore-progress"
+            :data-state="activeRestore.state"
+            :data-phase="activeRestore.phase"
+          >
+            <h4>
+              {{ t('elemental3.restore.running', { snapshot: activeRestore.snapshot, source: t(`elemental3.restore.source.${ activeRestore.source === 's3' ? 's3' : 'local' }`) }) }}
+              <span
+                class="badge-state ml-5"
+                :class="stateColor(activeRestore.state)"
+                data-testid="elemental3-restore-phase"
+              >{{ activeRestore.phase || t('elemental3.restore.phase.requested') }}</span>
+            </h4>
+            <ol class="e3-phases">
+              <li
+                v-for="st in activeRestore.steps"
+                :key="st.phase"
+                data-testid="elemental3-restore-step"
+                :data-phase="st.phase"
+                :data-state="st.state"
+              >
+                <span
+                  class="badge-state"
+                  :class="stateColor(st.state)"
+                >{{ t(`elemental3.progress.state.${ st.state }`) }}</span>
+                <span class="e3-phase-title">{{ st.phase }}</span>
+                <span class="text-muted">{{ restorePhaseText(st.phase) }}</span>
+              </li>
+            </ol>
+            <p
+              v-if="activeRestore.message"
+              class="e3-waiting"
+              data-testid="elemental3-restore-message"
+            >
+              {{ activeRestore.message }}
+            </p>
+            <Banner
+              v-if="restoreNotPickedUp"
+              color="warning"
+              data-testid="elemental3-restore-not-picked-up"
+            >
+              <div>
+                <p>{{ t('elemental3.restore.notPickedUp', { name: activeRestore.name, namespace }) }}</p>
+                <button
+                  type="button"
+                  class="btn btn-sm role-secondary"
+                  :disabled="!!busy"
+                  data-testid="elemental3-restore-withdraw"
+                  @click="withdrawRestore"
+                >
+                  {{ t('elemental3.restore.withdraw') }}
+                </button>
+              </div>
+            </Banner>
+            <table
+              v-if="activeRestore.servers.length"
+              class="e3-table"
+              data-testid="elemental3-restore-servers"
+            >
+              <thead>
+                <tr>
+                  <th>{{ t('elemental3.restore.server') }}</th>
+                  <th>{{ t('elemental3.restore.role') }}</th>
+                  <th>{{ t('elemental3.restore.result') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="sv in activeRestore.servers"
+                  :key="sv.name"
+                  data-testid="elemental3-restore-server"
+                  :data-state="sv.state"
+                >
+                  <td>{{ sv.name }}</td>
+                  <td>{{ restoreRoleText(sv.role) }}</td>
+                  <td>{{ sv.result || t('elemental3.restore.noReport') }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <p class="text-muted e3-small mb-0">
+              {{ t('elemental3.restore.runningNote', { name: activeRestore.name, requested: short(activeRestore.requested), elapsed: restoreElapsed }) }}
+              <span v-if="activeRestore.started">{{ t('elemental3.restore.stoppedAt', { time: short(activeRestore.started) }) }}</span>
+              <span v-if="activeRestore.agents.length"> {{ t('elemental3.restore.agents', { count: activeRestore.agents.length }) }}</span>
+            </p>
+          </section>
+          <Banner
+            v-else-if="lastRestore"
+            :color="lastRestore.state === 'succeeded' ? 'success' : 'error'"
+            data-testid="elemental3-restore-result"
+            :data-state="lastRestore.state"
+            :data-outcome="lastRestore.outcome"
+          >
+            <div>
+              <p>
+                <b>{{ t(`elemental3.restore.final.${ lastRestore.state }`, { snapshot: lastRestore.snapshot, source: t(`elemental3.restore.source.${ lastRestore.source === 's3' ? 's3' : 'local' }`) }) }}</b>
+                <span class="text-muted">{{ t('elemental3.restore.finalTimes', { requested: short(lastRestore.requested), completed: short(lastRestore.completed), duration: restoreDuration(lastRestore) }) }}</span>
+              </p>
+              <p
+                v-if="lastRestore.state === 'failed'"
+                data-testid="elemental3-restore-outcome"
+              >
+                <b>{{ t(`elemental3.restore.outcome.${ lastRestore.outcome }`) }}</b>
+              </p>
+              <p data-testid="elemental3-restore-result-message">
+                {{ lastRestore.message }}
+              </p>
+              <ul
+                v-if="lastRestore.state === 'failed' && lastRestore.started && lastRestore.servers.length"
+                class="mb-0"
+              >
+                <li
+                  v-for="sv in lastRestore.servers"
+                  :key="sv.name"
+                  data-testid="elemental3-restore-result-server"
+                >
+                  {{ sv.name }} ({{ restoreRoleText(sv.role) }}): {{ sv.result || t('elemental3.restore.noReport') }}
+                </li>
+              </ul>
+            </div>
+          </Banner>
+          <Banner
+            v-if="activeRestore && (!rancherReady || snapshotsError)"
+            color="info"
+            data-testid="elemental3-restore-list-away"
+            :label="t('elemental3.restore.listAway')"
+          />
+          <Banner
+            v-else-if="!rancherReady"
             color="info"
             :label="t('elemental3.snapshots.notImported')"
           />
@@ -2652,62 +3051,130 @@ export default {
               </tr>
             </thead>
             <tbody>
-              <tr
+              <template
                 v-for="sn in snapshotList"
                 :key="`${ sn.node }/${ sn.name }/${ sn.location }`"
-                data-testid="elemental3-snapshot"
               >
-                <td>{{ sn.name }}</td>
-                <td>{{ sn.node }}</td>
-                <td>{{ short(sn.created) }}</td>
-                <td>{{ sn.sizeText }}</td>
-                <td>{{ sn.location }}</td>
-                <td>{{ sn.error || (sn.ready ? t('elemental3.snapshots.ready') : t('elemental3.snapshots.notReady')) }}</td>
-                <td class="e3-actions">
-                  <template v-if="deletableSnapshots[sn.name]">
-                    <span
-                      v-if="snapshotDeleteStates[sn.name] === 'running'"
-                      class="text-muted"
-                      data-testid="elemental3-snapshot-deleting"
-                    >{{ t('elemental3.snapshots.deleting') }}</span>
-                    <template v-else-if="confirmSnapshotDelete === `${ sn.node }/${ sn.name }/${ sn.location }`">
-                      <span class="mr-5">{{ t(deletableSnapshots[sn.name].inS3 ? (deletableSnapshots[sn.name].onNode ? 'elemental3.snapshots.deleteConfirmBoth' : 'elemental3.snapshots.deleteConfirmS3') : 'elemental3.snapshots.deleteConfirmNode', { node: deletableSnapshots[sn.name].node }) }}</span>
-                      <button
-                        type="button"
-                        class="btn btn-sm bg-error"
-                        :disabled="!!busy"
-                        data-testid="elemental3-snapshot-delete-confirm"
-                        @click="deleteSnapshot(sn.name)"
-                      >
-                        {{ t('elemental3.snapshots.delete') }}
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm role-secondary"
-                        @click="confirmSnapshotDelete = ''"
-                      >
-                        {{ t('generic.cancel') }}
-                      </button>
-                    </template>
-                    <template v-else>
+                <tr data-testid="elemental3-snapshot">
+                  <td>{{ sn.name }}</td>
+                  <td>{{ sn.node }}</td>
+                  <td>{{ short(sn.created) }}</td>
+                  <td>{{ sn.sizeText }}</td>
+                  <td>{{ sn.location }}</td>
+                  <td>{{ sn.error || (sn.ready ? t('elemental3.snapshots.ready') : t('elemental3.snapshots.notReady')) }}</td>
+                  <td class="e3-actions">
+                    <button
+                      v-if="!restoreHidden"
+                      type="button"
+                      class="btn btn-sm role-secondary"
+                      :disabled="!!busy || !!restoreBlock || !!restoreRowBlocks[snapshotKey(sn)] || confirmRestore === snapshotKey(sn)"
+                      :title="restoreRowText(sn)"
+                      data-testid="elemental3-snapshot-restore"
+                      :data-block="restoreRowBlocks[snapshotKey(sn)] || restoreBlock"
+                      @click="openRestore(sn)"
+                    >
+                      {{ t('elemental3.restore.action') }}
+                    </button>
+                    <template v-if="deletableSnapshots[sn.name]">
                       <span
-                        v-if="snapshotDeleteStates[sn.name] === 'failed'"
-                        class="text-error mr-5"
-                        data-testid="elemental3-snapshot-delete-failed"
-                      >{{ t('elemental3.snapshots.deleteJobFailed') }}</span>
-                      <button
-                        type="button"
-                        class="btn btn-sm role-secondary"
-                        :disabled="!rancherReady || !!busy || upgradeRunning"
-                        data-testid="elemental3-snapshot-delete"
-                        @click="confirmSnapshotDelete = `${ sn.node }/${ sn.name }/${ sn.location }`"
-                      >
-                        {{ t('elemental3.snapshots.delete') }}
-                      </button>
+                        v-if="snapshotDeleteStates[sn.name] === 'running'"
+                        class="text-muted"
+                        data-testid="elemental3-snapshot-deleting"
+                      >{{ t('elemental3.snapshots.deleting') }}</span>
+                      <template v-else-if="confirmSnapshotDelete === `${ sn.node }/${ sn.name }/${ sn.location }`">
+                        <span class="mr-5">{{ t(deletableSnapshots[sn.name].inS3 ? (deletableSnapshots[sn.name].onNode ? 'elemental3.snapshots.deleteConfirmBoth' : 'elemental3.snapshots.deleteConfirmS3') : 'elemental3.snapshots.deleteConfirmNode', { node: deletableSnapshots[sn.name].node }) }}</span>
+                        <button
+                          type="button"
+                          class="btn btn-sm bg-error"
+                          :disabled="!!busy"
+                          data-testid="elemental3-snapshot-delete-confirm"
+                          @click="deleteSnapshot(sn.name)"
+                        >
+                          {{ t('elemental3.snapshots.delete') }}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm role-secondary"
+                          @click="confirmSnapshotDelete = ''"
+                        >
+                          {{ t('generic.cancel') }}
+                        </button>
+                      </template>
+                      <template v-else>
+                        <span
+                          v-if="snapshotDeleteStates[sn.name] === 'failed'"
+                          class="text-error mr-5"
+                          data-testid="elemental3-snapshot-delete-failed"
+                        >{{ t('elemental3.snapshots.deleteJobFailed') }}</span>
+                        <button
+                          type="button"
+                          class="btn btn-sm role-secondary"
+                          :disabled="!rancherReady || !!busy || upgradeRunning || !!activeRestore"
+                          data-testid="elemental3-snapshot-delete"
+                          @click="confirmSnapshotDelete = `${ sn.node }/${ sn.name }/${ sn.location }`; closeRestore()"
+                        >
+                          {{ t('elemental3.snapshots.delete') }}
+                        </button>
+                      </template>
                     </template>
-                  </template>
-                </td>
-              </tr>
+                  </td>
+                </tr>
+                <tr
+                  v-if="confirmRestore === snapshotKey(sn)"
+                  class="e3-restore-confirm"
+                >
+                  <td colspan="7">
+                    <div
+                      class="e3-panel e3-danger mb-0"
+                      data-testid="elemental3-restore-confirm"
+                    >
+                      <h4>{{ t('elemental3.restore.confirm.title', { cluster: name, snapshot: sn.name }) }}</h4>
+                      <p>{{ t(sn.s3 ? 'elemental3.restore.confirm.fromS3' : 'elemental3.restore.confirm.fromNode', { created: short(sn.created), node: sn.node, location: sn.location }) }}</p>
+                      <ul>
+                        <li><b>{{ t('elemental3.restore.confirm.lost', { created: short(sn.created) }) }}</b></li>
+                        <li>{{ t('elemental3.restore.confirm.apiAway') }}</li>
+                        <li>{{ t('elemental3.restore.confirm.restarts') }}</li>
+                        <li>{{ t('elemental3.restore.confirm.measured') }}</li>
+                        <li>{{ t('elemental3.restore.confirm.ifItFails') }}</li>
+                      </ul>
+                      <label>{{ t('elemental3.restore.confirm.type', { cluster: name }) }}
+                        <input
+                          v-model="restoreTyped"
+                          type="text"
+                          autocomplete="off"
+                          spellcheck="false"
+                          class="e3-restore-name"
+                          data-testid="elemental3-restore-confirm-name"
+                          @keyup.enter="startRestore"
+                        >
+                      </label>
+                      <div class="mt-10">
+                        <button
+                          type="button"
+                          class="btn bg-error"
+                          :disabled="!!busy || !restoreConfirmed || !!restoreBlock"
+                          data-testid="elemental3-restore-confirm-apply"
+                          @click="startRestore"
+                        >
+                          {{ t('elemental3.restore.confirm.apply') }}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn role-secondary ml-10"
+                          data-testid="elemental3-restore-confirm-cancel"
+                          @click="closeRestore"
+                        >
+                          {{ t('generic.cancel') }}
+                        </button>
+                        <span
+                          v-if="restoreBlock"
+                          class="text-error ml-10"
+                        >{{ restoreBlockText }}</span>
+                      </div>
+                    </div>
+                  </td>
+                </tr>
+              </template>
               <tr v-if="!snapshotList.length">
                 <td colspan="7">
                   {{ t('elemental3.snapshots.none') }}
@@ -2715,8 +3182,55 @@ export default {
               </tr>
             </tbody>
           </table>
+          <p
+            v-if="!restoreHidden && restoreBlock && restoreBlock !== 'controlPlaneLost'"
+            class="text-muted"
+            data-testid="elemental3-restore-blocked"
+            :data-reason="restoreBlock"
+          >
+            {{ t('elemental3.restore.blocked', { why: restoreBlockText }) }}
+          </p>
+          <table
+            v-if="restoreList.length > 1 || (restoreList.length === 1 && activeRestore)"
+            class="e3-table"
+            data-testid="elemental3-restore-history"
+          >
+            <thead>
+              <tr>
+                <th>{{ t('elemental3.restore.history') }}</th>
+                <th>{{ t('elemental3.snapshots.name') }}</th>
+                <th>{{ t('elemental3.restore.requestedAt') }}</th>
+                <th>{{ t('elemental3.restore.endedAt') }}</th>
+                <th>{{ t('elemental3.restore.result') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="r in restoreList.slice(0, 10)"
+                :key="r.name"
+                data-testid="elemental3-restore-history-row"
+                :data-state="r.state"
+              >
+                <td>{{ r.name }}</td>
+                <td>{{ r.snapshot }} ({{ t(`elemental3.restore.source.${ r.source === 's3' ? 's3' : 'local' }`) }})</td>
+                <td>{{ short(r.requested) }}</td>
+                <td>{{ short(r.completed) }}</td>
+                <td>
+                  {{ r.phase || t('elemental3.restore.phase.requested') }}<template v-if="r.state === 'failed'">
+                    : {{ r.message }}
+                  </template>
+                </td>
+              </tr>
+            </tbody>
+          </table>
           <p class="text-muted e3-small">
             {{ t('elemental3.snapshots.note') }}
+          </p>
+          <p
+            v-if="!restoreHidden"
+            class="text-muted e3-small"
+          >
+            {{ t('elemental3.restore.note') }}
           </p>
         </Tab>
 
@@ -3050,6 +3564,18 @@ export default {
     border-radius: var(--border-radius);
     padding: 15px;
     margin-bottom: 20px;
+  }
+  .e3-danger {
+    border-color: var(--error);
+  }
+  .e3-restore-confirm > td {
+    white-space: normal;
+  }
+  .e3-restore-name {
+    display: block;
+    width: 100%;
+    max-width: 420px;
+    margin-top: 5px;
   }
   .e3-waiting {
     font-size: 15px;
