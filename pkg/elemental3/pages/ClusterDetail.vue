@@ -1537,6 +1537,13 @@ export default {
       return ['init', 'joiner'].includes(role) ? this.t(`elemental3.restore.roles.${ role }`) : role;
     },
 
+    /** One cell of the list of restores: the phase, and for a failure the backend's message */
+    historyText(r) {
+      const phase = r.phase || this.t('elemental3.restore.phase.requested');
+
+      return r.state === 'failed' ? `${ phase }: ${ r.message }` : phase;
+    },
+
     restoreDuration(r) {
       return durationText(secondsBetween(r.requested, r.completed));
     },
@@ -3216,9 +3223,7 @@ export default {
                 <td>{{ short(r.requested) }}</td>
                 <td>{{ short(r.completed) }}</td>
                 <td>
-                  {{ r.phase || t('elemental3.restore.phase.requested') }}<template v-if="r.state === 'failed'">
-                    : {{ r.message }}
-                  </template>
+                  {{ historyText(r) }}
                 </td>
               </tr>
             </tbody>
