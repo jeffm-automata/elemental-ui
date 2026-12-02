@@ -7,6 +7,14 @@
  */
 import { OfferedRelease, ReleaseOption, ReleaseRef } from './release';
 
+/**
+ * Annotation an administrator puts on an AvailableRelease to withdraw it: the release stays in the catalog
+ * and in its registry (a cluster that runs it keeps working), and it is no longer offered as an upgrade
+ * target. The value is the reason, shown to the user. Removing the annotation offers the release again.
+ * The catalog controller writes only its own two labels and the spec, so the annotation survives its syncs.
+ */
+export const WITHDRAWN_ANNOTATION = 'lifecycle.suse.com/withdrawn';
+
 /** Collection path relative to the Kubernetes API root of the management cluster. */
 export const CATALOG_PATH = '/apis/lifecycle.suse.com/v1alpha1/availablereleases';
 
@@ -41,6 +49,9 @@ export function catalogOptions(items: any[]): ReleaseOption[] {
     if (!registry || !spec.version) {
       return;
     }
+    const annotations = item?.metadata?.annotations || {};
+    const withdrawn = Object.prototype.hasOwnProperty.call(annotations, WITHDRAWN_ANNOTATION);
+
     out.push({
       registry,
       version:    `${ spec.version }`,
@@ -50,10 +61,18 @@ export function catalogOptions(items: any[]): ReleaseOption[] {
       os:         spec.operatingSystem?.version || '',
       stale:      item?.status?.stale === true,
       ...(spec.source ? { catalogSource: `${ spec.source }` } : {}),
+      ...(withdrawn ? { withdrawn: true, withdrawnReason: `${ annotations[WITHDRAWN_ANNOTATION] || '' }`.trim() } : {}),
     });
   });
 
   return out;
+}
+
+/** The reason of a withdrawn entry as one sentence ('' when none was given): trimmed, ending with a full stop. */
+export function withdrawnReason(o: ReleaseOption | undefined): string {
+  const reason = `${ o?.withdrawnReason || '' }`.trim();
+
+  return reason && !/[.!?]$/.test(reason) ? `${ reason }.` : reason;
 }
 
 /** Names of the sources that have at least one stale entry. */
@@ -165,10 +184,11 @@ export interface NotOfferedGroup {
 
 /**
  * Known releases that are not valid targets, one group per reason, so that a catalog with fifty old
- * releases makes one line and not fifty. The current release itself is not counted.
+ * releases makes one line and not fifty. The current release itself is not counted. Withdrawn releases
+ * that would otherwise be offered come first: they are the ones a user may be looking for.
  */
 export function notOfferedGroups(offered: OfferedRelease[], currentVersion = '', show = 3): NotOfferedGroup[] {
-  const order: OfferedRelease['blocked'][] = ['otherLineage', 'notComparable', 'notNewer'];
+  const order: OfferedRelease['blocked'][] = ['withdrawn', 'otherLineage', 'notComparable', 'notNewer'];
 
   return order.map((blocked) => {
     const versions = [...new Set((offered || []).filter((o) => o.blocked === blocked && o.version !== currentVersion).map((o) => o.version))];

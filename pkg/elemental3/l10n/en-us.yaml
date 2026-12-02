@@ -389,6 +389,10 @@ elemental3:
       notNewer: not newer than the current release
       notComparable: version cannot be compared with the current one
       otherLineage: another lineage than the current release
+      withdrawn: withdrawn from the release catalog by its administrator
+    pickedWithdrawn: '{version} was withdrawn from the release catalog and is not offered. Reason given: {reason} It can still be pulled, so Upgrade is not disabled; choose another release unless you were told to use this one.'
+    currentWithdrawn: 'The release this cluster runs, {version}, was withdrawn from the release catalog. Reason given: {reason} The cluster keeps working and the release stays available; upgrade to a release that is offered.'
+    noReason: '(none).'
     upgrade: Upgrade
     upgradeFailed: 'The Release was not accepted: {error}'
     afterImport: 'Upgrades become available here once the machines are up and Rancher has imported the cluster.'

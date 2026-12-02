@@ -322,11 +322,15 @@ export interface ReleaseOption {
   stale?: boolean;
   /** Only from the release catalog: name of the ReleaseSource the entry comes from */
   catalogSource?: string;
+  /** Only from the release catalog: an administrator withdrew the release (annotation lifecycle.suse.com/withdrawn); never offered */
+  withdrawn?: boolean;
+  /** The reason the administrator gave; '' when none */
+  withdrawnReason?: string;
 }
 
 export interface OfferedRelease extends ReleaseOption {
   /** Why this release is not a valid target; '' when it is offered */
-  blocked: '' | 'notNewer' | 'notComparable' | 'otherLineage';
+  blocked: '' | 'notNewer' | 'notComparable' | 'otherLineage' | 'withdrawn';
 }
 
 /**
@@ -335,6 +339,7 @@ export interface OfferedRelease extends ReleaseOption {
  * the name the release manifest states when the release catalog says it for both the current release
  * (`currentLineage`) and the candidate; otherwise it is the name of the manifest repository. The rest
  * is returned with the reason, so the page can say why it is not offered instead of silently hiding it.
+ * A release the catalog marks as withdrawn is not offered even when it is newer and of the same lineage.
  * Same rule as `Reachable` in the catalog controller (internal/catalog/reach.go of the Lifecycle Manager).
  */
 export function offeredReleases(known: ReleaseOption[], current: ReleaseRef | null, currentLineage = ''): OfferedRelease[] {
@@ -365,6 +370,10 @@ export function offeredReleases(known: ReleaseOption[], current: ReleaseRef | nu
       }
     } else if (!blocked && current?.registry && repositoryName(current.registry) !== repositoryName(k.registry)) {
       blocked = 'otherLineage';
+    }
+    // Withdrawn in the catalog: known (the page can still name it and say why), never offered
+    if (!blocked && k.withdrawn) {
+      blocked = 'withdrawn';
     }
     out.push({ ...k, blocked });
   });

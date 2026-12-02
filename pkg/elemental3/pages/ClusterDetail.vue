@@ -18,7 +18,7 @@ import {
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
 import {
-  CATALOG_PATH, catalogLabel, componentText, currentLineage, knownReleases, notOfferedGroups, pickedRelease
+  CATALOG_PATH, catalogLabel, componentText, currentLineage, knownReleases, notOfferedGroups, pickedRelease, withdrawnReason
 } from '../lib/catalog';
 import {
   DEFAULT_UNHEALTHY_MINUTES, MHC_API, SNAPSHOT_FILES_PATH, SNAPSHOT_JOB_LABEL, SNAPSHOT_JOB_NAMESPACE,
@@ -569,6 +569,27 @@ export default {
       const known = pickedRelease(this.offered, this.target);
 
       return known && known.source === 'catalog' ? known : undefined;
+    },
+
+    /** The catalog entry of the release the cluster runs when that release was withdrawn; undefined otherwise */
+    currentWithdrawn() {
+      const known = pickedRelease(this.knownReleases, this.currentRelease);
+
+      return known && known.withdrawn ? known : undefined;
+    },
+
+    /** Text of the banner about a withdrawn current release; '' when it is not withdrawn */
+    currentWithdrawnText() {
+      const c = this.currentWithdrawn;
+
+      return c ? this.t('elemental3.release.currentWithdrawn', { version: c.version, reason: withdrawnReason(c) || this.t('elemental3.release.noReason') }) : '';
+    },
+
+    /** Text of the banner about a selected or typed target that was withdrawn; '' otherwise */
+    pickedWithdrawnText() {
+      const p = this.picked;
+
+      return p && p.withdrawn ? this.t('elemental3.release.pickedWithdrawn', { version: p.version, reason: withdrawnReason(p) || this.t('elemental3.release.noReason') }) : '';
     },
 
     /** One line about the picked catalog entry: the whole manifest reference, Kubernetes, OS, catalog source */
@@ -1925,6 +1946,18 @@ export default {
           v-if="targetInvalid"
           color="error"
           :label="t('elemental3.release.targetInvalid')"
+        />
+        <Banner
+          v-if="currentWithdrawnText"
+          color="warning"
+          data-testid="elemental3-release-current-withdrawn"
+          :label="currentWithdrawnText"
+        />
+        <Banner
+          v-if="pickedWithdrawnText && !upgradeRunning"
+          color="error"
+          data-testid="elemental3-release-picked-withdrawn"
+          :label="pickedWithdrawnText"
         />
         <Banner
           v-if="picked && picked.stale && !upgradeRunning"

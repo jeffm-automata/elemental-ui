@@ -1,5 +1,6 @@
 import {
-  CATALOG_PATH, catalogLabel, catalogOptions, componentText, currentLineage, knownReleases, notOfferedGroups, pickedRelease, staleSources
+  CATALOG_PATH, WITHDRAWN_ANNOTATION, catalogLabel, catalogOptions, componentText, currentLineage, knownReleases, notOfferedGroups, pickedRelease, staleSources,
+  withdrawnReason
 } from '../catalog';
 import { ReleaseOption, offeredReleases } from '../release';
 
@@ -251,5 +252,75 @@ describe('notOfferedGroups', () => {
   it('is empty when everything known is offered or nothing is known', () => {
     expect(notOfferedGroups(offeredReleases(known, null))).toStrictEqual([]);
     expect(notOfferedGroups([])).toStrictEqual([]);
+  });
+});
+
+describe('withdrawn releases', () => {
+  const withdraw = (item: any, reason: string) => ({ ...item, metadata: { ...item.metadata, annotations: { [WITHDRAWN_ANNOTATION]: reason } } });
+  const items = [
+    catalogList.items[0],
+    withdraw(catalogList.items[1], 'rke2 ran outside its SELinux domain'),
+    withdraw(catalogList.items[2], ''),
+    catalogList.items[3],
+    catalogList.items[4],
+    entry('published', PUBLISHED, '1.37.3-1.1', 'suse-core', 'v1.37.3+rke2r1', '16.1-80.1'),
+  ];
+  const known = catalogOptions(items);
+  const verdicts = (current: { registry: string; version: string }) => Object.fromEntries(
+    offeredReleases(known, current, currentLineage(current, known)).map((o) => [o.version, o.blocked || 'offered'])
+  );
+
+  it('reads the annotation: its presence withdraws, its value is the reason; entries without it are unchanged', () => {
+    expect(known.map((k) => [k.version, k.withdrawn, k.withdrawnReason])).toStrictEqual([
+      ['1.37.1-17.1', undefined, undefined],
+      ['1.37.2-20.3', true, 'rke2 ran outside its SELinux domain'],
+      ['1.37.2-20.3-e3p.1', true, ''],
+      ['1.38.0-1.1', undefined, undefined],
+      ['1.36.9-1.1', undefined, undefined],
+      ['1.37.3-1.1', undefined, undefined],
+    ]);
+    expect(catalogOptions(catalogList.items).some((k) => 'withdrawn' in k)).toBe(false);
+    expect(withdrawnReason(known[1])).toBe('rke2 ran outside its SELinux domain.');
+    expect(withdrawnReason({ ...known[1], withdrawnReason: ' Broken. ' })).toBe('Broken.');
+    expect(withdrawnReason(known[2])).toBe('');
+    expect(withdrawnReason(undefined)).toBe('');
+  });
+
+  it('does not offer a withdrawn release that is newer and of the same lineage; the rest is offered as before', () => {
+    expect(verdicts({ registry: PUBLISHED, version: '1.37.1-17.1' })).toStrictEqual({
+      '1.38.0-1.1':        'otherLineage',
+      '1.37.3-1.1':        'offered',
+      '1.37.2-20.3-e3p.1': 'withdrawn',
+      '1.37.2-20.3':       'withdrawn',
+      '1.37.1-17.1':       'notNewer',
+      '1.36.9-1.1':        'notNewer',
+    });
+  });
+
+  it('a cluster that runs a withdrawn release: the release is found with its lineage, and newer releases are offered', () => {
+    const current = { registry: PUBLISHED, version: '1.37.2-20.3' };
+
+    expect(currentLineage(current, known)).toBe('suse-core');
+    expect(pickedRelease(known, current)?.withdrawn).toBe(true);
+    expect(verdicts(current)).toStrictEqual({
+      '1.38.0-1.1':        'otherLineage',
+      '1.37.3-1.1':        'offered',
+      '1.37.2-20.3-e3p.1': 'withdrawn', // the carried build of the same base sorts above it, and is withdrawn too
+      '1.37.2-20.3':       'notNewer',
+      '1.37.1-17.1':       'notNewer',
+      '1.36.9-1.1':        'notNewer',
+    });
+  });
+
+  it('names the withdrawn releases first among those not offered, and a typed one is found with its reason', () => {
+    const current = { registry: PUBLISHED, version: '1.37.1-17.1' };
+    const offered = offeredReleases(known, current, currentLineage(current, known));
+
+    expect(notOfferedGroups(offered, current.version)[0]).toStrictEqual({
+      blocked: 'withdrawn', count: 2, versions: ['1.37.2-20.3-e3p.1', '1.37.2-20.3'], more: 0
+    });
+    const typed = pickedRelease(offered, { registry: PUBLISHED, version: '1.37.2-20.3' });
+
+    expect([typed?.blocked, typed?.withdrawnReason]).toStrictEqual(['withdrawn', 'rke2 ran outside its SELinux domain']);
   });
 });
