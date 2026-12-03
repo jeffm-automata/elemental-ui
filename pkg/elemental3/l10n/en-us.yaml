@@ -287,7 +287,7 @@ elemental3:
     rebuildPhase:
       Validating: 'Checks: the API of the cluster does not answer, the control plane has an S3 target, and the bucket holds the snapshot. Nothing is changed yet.'
       Rebuilding: 'The control plane provider checks for 3 minutes that nothing answers, deletes the control plane machines from before, and creates one machine that restores the snapshot before RKE2 starts. The API is away.'
-      Verifying: 'The restored API answers. Waiting for the other control plane machines to join and for every node; the RKE2 agent on the worker nodes is restarted.'
+      Verifying: 'The restored API answers. The RKE2 agent on the worker nodes is restarted (tried again until a worker starts the pod that does it), then the other control plane machines join.'
     rebuildAskedAt: 'The control plane provider was asked to rebuild at {time}.'
     source:
       local: file on a control plane node
@@ -389,7 +389,7 @@ elemental3:
         lostTyped: 'Everything written to the cluster after that snapshot was taken is lost.'
         deleted: '{total, plural, =0 {No control plane Machine object is left to delete.} =1 {The 1 control plane machine Cluster API still lists is deleted with its disk, and with it any snapshot file on that node.} other {The # control plane machines Cluster API still lists are deleted with their disks, and with them any snapshot file on those nodes.}}'
         rebuilt: 'One new control plane machine is created and restores the snapshot before RKE2 starts; then the other control plane machines are created and join it. They are new machines with new node names. The name of the cluster, its address and its Rancher cluster stay.'
-        workers: 'Worker machines are not replaced; pods on them keep running, and the RKE2 agent on each is restarted at the end.'
+        workers: 'Worker machines are not replaced, and pods on them keep running. A worker that was kept does not see new pods until its RKE2 agent is restarted, which the controller does as soon as the worker starts a pod again. How long that takes grows with the age of the snapshot at the time of the loss. If no pod starts within 30 minutes the request ends as Failed although the control plane is rebuilt: then restart rke2-agent on the worker, or replace the worker machine.'
         releaseBehind: 'When the list was copied the cluster ran release {ran}, applied by an upgrade in place, but it was created with {created}, and new machines start from the node image of {created}. A rebuild of a cluster that was upgraded in place had not been tested when this was written; the upgrade plans left in the cluster may upgrade the new machines again, which needs the registry of the release.'
         releaseBehindUnknown: 'When the list was copied the cluster ran release {ran}, applied by an upgrade in place. New machines start from the node image the cluster was created with, which is older. A rebuild of a cluster that was upgraded in place had not been tested when this was written; the upgrade plans left in the cluster may upgrade the new machines again, which needs the registry of the release.'
         measured: 'Measured in the lab on a cluster with 3 control plane machines and 1 worker (two samples, on different builds): the API answered again 9 and 15 minutes after the request, and the request ended after 20 to 25 minutes.'

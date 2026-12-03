@@ -208,6 +208,10 @@ create one machine that restores the snapshot from the bucket before RKE2 starts
   name, address and Rancher cluster; workers kept), lab timings as single samples, what a failure costs, and, for a
   cluster that was upgraded in place, that new machines start from the node image it was created with. The name of
   the cluster has to be typed.
+- **Workers that are kept** do not see new pods after the rebuild until their RKE2 agent is restarted (their kubelet
+  watches from a version of the cluster that is gone). The controller restarts it with a Job, which it creates
+  again until the worker starts one; the wait grows with the age of the snapshot at the loss, and after 30 minutes
+  the request ends as Failed with the control plane rebuilt. The confirmation says so.
 - **Progress and end** as for a restore in place: phases `Validating`, `Rebuilding`, `Verifying`, the controller's
   message with the provider's phase, and for a failure whether nothing was changed (failed in the checks, or refused
   by the provider), the control plane was not rebuilt (it may have no machine left), or it was rebuilt but not every
