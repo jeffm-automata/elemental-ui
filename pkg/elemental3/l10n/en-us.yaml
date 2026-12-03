@@ -67,6 +67,7 @@ elemental3:
     error: Error
     deleting: Deleting
     restoring: Restoring
+    unreachable: Control plane unreachable
   endpoint:
     loadBalancer: 'Control plane address: assigned by Harvester (a load balancer in the VM namespace, address by DHCP). The cluster page shows it after creation.'
     denied: 'Your Harvester account may not create and delete load balancers in namespace {namespace}, so the Harvester provider cannot create the one for the control plane. Ask for that right (loadbalancers.loadbalancer.harvesterhci.io: create, delete), or use a fixed address below.'
@@ -101,6 +102,9 @@ elemental3:
     title: Provisioning
     provisioned: 'Provisioned: every step this page can read is done.'
     duringUpgrade: 'An upgrade is running (see Elemental Release below). Rancher loses the cluster while a control plane node restarts and finds it again by itself.'
+    duringRestore: 'A restore from a snapshot is running (see the Snapshots tab). RKE2 is stopped and started on the control plane nodes; Rancher loses the cluster meanwhile and finds it again by itself.'
+    duringRebuild: 'The control plane is being rebuilt from a snapshot (see the Snapshots tab). Its machines are deleted and created again; Rancher finds the cluster again by itself when the new control plane answers.'
+    controlPlaneLost: 'No control plane machine of this cluster is healthy, and Rancher does not reach its API. Nothing is being provisioned. See the Snapshots tab.'
     note: 'This page only shows what the objects on the management cluster report (refreshed every 10 seconds). The work is done by Cluster API, the RKE2 and Harvester providers, and Rancher Turtles.'
     waitingFor:
       written: Waiting for the cluster object
@@ -271,11 +275,19 @@ elemental3:
     notReady: Not ready
     none: No snapshots yet.
     notImported: 'Snapshots are read from the cluster itself, through Rancher. They appear when Rancher has imported the cluster.'
+    notReachable: 'Snapshots are read from the cluster itself, through Rancher, and Rancher does not reach its API now.'
     note: 'Snapshots RKE2 has recorded in the cluster (etcdsnapshotfiles.k3s.cattle.io). Snapshot now runs one Job in kube-system that calls rke2 etcd-snapshot save on a control plane node; Delete, offered for snapshots taken with Snapshot now, runs one that calls rke2 etcd-snapshot delete. Restore asks a controller on the management cluster to roll the cluster back to the snapshot (one EtcdRestore object).'
   restore:
     action: Restore
     pageBanner: 'This cluster is being restored to snapshot {snapshot} ({phase}). Its API is away for several minutes; the progress is on the Snapshots tab.'
+    pageBannerRebuild: 'The control plane of this cluster is being rebuilt from snapshot {snapshot} ({phase}). Its API is away until the new control plane answers; the progress is on the Snapshots tab.'
     running: 'Restoring to snapshot {snapshot} ({source})'
+    runningRebuild: 'Rebuilding the control plane from snapshot {snapshot} ({source})'
+    rebuildPhase:
+      Validating: 'Checks: the API of the cluster does not answer, the control plane has an S3 target, and the bucket holds the snapshot. Nothing is changed yet.'
+      Rebuilding: 'The control plane provider checks for 3 minutes that nothing answers, deletes the control plane machines from before, and creates one machine that restores the snapshot before RKE2 starts. The API is away.'
+      Verifying: 'The restored API answers. Waiting for the other control plane machines to join and for every node; the RKE2 agent on the worker nodes is restarted.'
+    rebuildAskedAt: 'The control plane provider was asked to rebuild at {time}.'
     source:
       local: file on a control plane node
       s3: object in the S3 bucket
@@ -302,11 +314,18 @@ elemental3:
     final:
       succeeded: 'Restored to snapshot {snapshot} ({source}).'
       failed: 'The restore to snapshot {snapshot} ({source}) failed.'
+    finalRebuild:
+      succeeded: 'The control plane was rebuilt from snapshot {snapshot} ({source}).'
+      failed: 'The rebuild of the control plane from snapshot {snapshot} ({source}) failed.'
     finalTimes: ' Requested {requested}, ended {completed} ({duration}).'
     outcome:
       unchanged: 'Nothing on the cluster was changed: it failed before any server was stopped.'
       dataFromBefore: 'The old data is back: the cluster runs with the data it had before the attempt.'
       restoredIncomplete: 'etcd WAS restored from the snapshot, but not every node came back. Look at the nodes before anything else.'
+      unchangedRebuild: 'Nothing was changed: it failed in the checks, before the control plane provider was asked. No machine was deleted or created.'
+      refused: 'Nothing was changed: the control plane provider refused to rebuild, because its own checks did not confirm that the control plane is gone.'
+      rebuildFailed: 'The control plane was NOT rebuilt. The control plane machines from before may already be deleted, so the cluster can be without any control plane machine now. Worker machines were not touched. A new request can be made.'
+      rebuiltIncomplete: 'The control plane WAS rebuilt from the snapshot, but not every machine or node came back. Look at the machines and nodes before anything else.'
       unknown: 'The controller did not say which data the cluster runs with now. Look at the cluster before another attempt.'
     history: Restore request
     requestedAt: Requested
@@ -317,7 +336,7 @@ elemental3:
       noController: 'Restoring a snapshot is not available on this Rancher: no restore controller is installed on the management cluster (it does not serve etcdrestores.etcdrestore.e3p.io). Its administrator can install one.'
       noRight: 'Restoring a snapshot is not available to your account. Missing right on the management cluster: {right}.'
       restoreRunning: 'A restore of this cluster is running.'
-      controlPlaneLost: 'No control plane machine of this cluster is healthy ({healthy} of {total}). The restore offered here needs the API of the cluster and every control plane node, so it cannot be used now. Restoring a cluster after the loss of its whole control plane is separate work in progress and is not offered on this page.'
+      controlPlaneLost: 'No control plane machine of this cluster is healthy ({healthy} of {total}). A restore in place needs the API of the cluster and every control plane node.'
       notReachable: 'Rancher does not reach the API of the cluster. A restore needs it to start.'
       serversNotReady: 'Control plane node {nodes} is not Ready. This restore needs every control plane node: replace the machine first.'
       paused: 'The Cluster object is paused (spec.paused), and not by a restore.'
@@ -341,7 +360,40 @@ elemental3:
       ifItFails: 'A restore cannot be stopped from this page once the servers have been told to stop. If it fails after that, the control plane nodes start again with the data they had; in the worst case that takes about 26 minutes without API.'
       type: 'To confirm, type the name of the cluster ({cluster}):'
       apply: Restore the cluster to this snapshot
-    note: 'Before Restore is offered this page checks, each time it refreshes: no other restore of the cluster runs (EtcdRestore objects of the namespace); Rancher reaches the cluster and every control plane node is Ready; no upgrade and no change of chart values runs (the Release of the cluster); no machine is being created, replaced or deleted (control plane and worker pool objects, Machines); the Cluster is not paused; no snapshot Job of this page runs. The controller checks the nodes and the snapshot again before it changes anything. Only with the control plane intact; a snapshot older than the last upgrade is not offered.'
+    note: 'Before Restore is offered this page checks, each time it refreshes: no other restore of the cluster runs (EtcdRestore objects of the namespace); Rancher reaches the cluster and every control plane node is Ready; no upgrade and no change of chart values runs (the Release of the cluster); no machine is being created, replaced or deleted (control plane and worker pool objects, Machines); the Cluster is not paused; no snapshot Job of this page runs. The controller checks the nodes and the snapshot again before it changes anything. A snapshot older than the last upgrade is not offered. When no control plane machine is healthy, this tab offers to rebuild the control plane from a snapshot in the S3 bucket instead.'
+    record:
+      kept: 'For a rebuild after the loss of the whole control plane, this page keeps a copy of the rows that are objects in the S3 bucket on the management cluster (annotation elemental.suse.com/s3-snapshots of the Cluster object; names, times and sizes, no credentials): {count, plural, =1 {1 snapshot} other {# snapshots}}, as listed {time}. It is brought up to date while this page is open, and only then.'
+      none: 'For a rebuild after the loss of the whole control plane, this page keeps a copy of the rows that are objects in the S3 bucket on the management cluster. No copy has been written yet.'
+      cannot: 'Your account may not write it (patch of the Cluster object).'
+      failed: 'Writing the copy failed: {error}'
+    lost:
+      pageBanner: 'No control plane machine of this cluster is healthy ({healthy} of {total}), and Rancher does not reach its API. If the control plane is lost, it can be rebuilt from a snapshot in the S3 bucket: see the Snapshots tab.'
+      title: 'No control plane machine is healthy ({healthy} of {total}): rebuild the control plane from a snapshot in the S3 bucket'
+      what: 'A restore in place needs the API of the cluster and every control plane node, so it cannot be used now. If every control plane machine, or the etcd data on every one of them, is lost, the control plane can be rebuilt: new control plane machines are created and the first of them restores a snapshot from the S3 bucket. This is offered only while Cluster API reports no control plane machine as healthy and Rancher does not reach the API.'
+      block:
+        stillReachable: 'Not offered now: Rancher still reports the API of the cluster as reachable. A control plane that answers is never rebuilt.'
+        noS3Target: 'Not possible: the control plane of this cluster has no S3 target for etcd snapshots. Snapshot files on the control plane nodes are gone with the machines.'
+        deleting: 'The cluster is being deleted.'
+      recorded: 'The cluster cannot be asked for its snapshots. This is the copy of its list this page wrote to the management cluster when it last read it, {time}: {count, plural, =1 {1 snapshot} other {# snapshots}} in the S3 bucket. Snapshots taken after that time are not in it, and an object it names may have been removed from the bucket since (retention). The bucket itself is not read by this page.'
+      noRecord: 'The cluster cannot be asked for its snapshots, and this page has no copy of its list on the management cluster (it writes one while it is open on a cluster with an S3 target). A snapshot can still be named by hand.'
+      action: Rebuild from this snapshot
+      other: 'Another snapshot in the bucket, by name:'
+      otherNote: 'The name as the S3 store lists it under the folder of this cluster, without the folder. The controller checks that the bucket holds it before anything is changed.'
+      confirm:
+        title: 'Rebuild the control plane of {cluster} from snapshot {snapshot}?'
+        fromRecord: 'Snapshot taken {created}; restored from the object in the S3 bucket ({location}).'
+        typedName: 'A name typed by hand: this page does not know when that snapshot was taken.'
+        statement: 'With this request you state that every control plane machine of this cluster, or its etcd data, is lost. The controller acts only after the API of the cluster has not answered for about 4 minutes; a control plane that answers is never rebuilt.'
+        lost: 'Everything written to the cluster after {created} is lost. Workloads, configuration and secrets that were created, changed or deleted since then return to what they were at that time.'
+        lostTyped: 'Everything written to the cluster after that snapshot was taken is lost.'
+        deleted: '{total, plural, =0 {No control plane Machine object is left to delete.} =1 {The 1 control plane machine Cluster API still lists is deleted with its disk, and with it any snapshot file on that node.} other {The # control plane machines Cluster API still lists are deleted with their disks, and with them any snapshot file on those nodes.}}'
+        rebuilt: 'One new control plane machine is created and restores the snapshot before RKE2 starts; then the other control plane machines are created and join it. They are new machines with new node names. The name of the cluster, its address and its Rancher cluster stay.'
+        workers: 'Worker machines are not replaced; pods on them keep running, and the RKE2 agent on each is restarted at the end.'
+        releaseBehind: 'When the list was copied the cluster ran release {ran}, but it was created with {created}, and new machines start from the node image of {created}. A rebuild of a cluster that was upgraded in place had not been tested when this was written; the upgrade plans left in the cluster may upgrade the new machines again, which needs the registry of the release.'
+        measured: 'Measured in the lab on a cluster with 3 control plane machines and 1 worker (two samples, on different builds): the API answered again 9 and 15 minutes after the request, and the request ended after 20 to 25 minutes.'
+        ifItFails: 'Before anything is changed the controller checks from the management cluster that the bucket holds the snapshot; a wrong name ends the request after about 90 seconds. It cannot be stopped from this page once the provider has started. If the snapshot cannot be restored on the new machine, the request fails after up to 30 minutes, the cluster is left without control plane machines, and a new request can be made.'
+        apply: Rebuild the control plane from this snapshot
+      note: 'One object is written: the same restore request as for a restore in place, with the statement that the control plane is lost. The restore controller on the management cluster and the control plane provider do the rest.'
   components:
     title: Chart values
     chart: Chart
@@ -431,6 +483,10 @@ elemental3:
     title: Elemental Release
     current: Current release
     unknown: unknown
+    unreadable: not readable now
+    unreadableRestore: not readable during the restore
+    unreadableNote: 'The release is recorded in the cluster itself, and Rancher does not reach its API now.'
+    createdWith: 'The cluster was created with {version}.'
     oneVersion: 'One version for the OS, Kubernetes (RKE2) and the applications of the release.'
     fromCreate: 'as created; the Lifecycle Manager has not applied a release yet'
     target: Upgrade to

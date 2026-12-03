@@ -172,9 +172,43 @@ controller on the management cluster does the work (`jeffm-automata/cluster-api-
   older than the last upgrade (the restored data would name the release from before; not tested, so not offered.
   After a change of chart values that followed a second upgrade only the first upgrade is still known to the page).
 - **Not shown**, with the reason in a banner, when the management cluster does not serve the API (no controller) or
-  the account may not create the object in the namespace. When no control plane machine is healthy the page says
-  that this restore cannot be used; a restore after the loss of the whole control plane is not part of this page.
+  the account may not create the object in the namespace. When no control plane machine is healthy this restore
+  cannot be used; the page then offers the rebuild below.
 - A request that the controller does not answer within 90 seconds is reported as such and can be withdrawn (the
   object is deleted; nothing has been changed by it).
 - While a restore runs the cluster's badge reads "Restoring", and Snapshot now, Delete, Change schedule, Upgrade and
   Rotate certificates are disabled.
+
+## Rebuild after the loss of every control plane machine (0.7.5)
+
+When Cluster API reports **no** control plane machine of an initialized cluster as healthy **and** Rancher does not
+reach the API, the Snapshots tab offers **Rebuild from this snapshot** instead of Restore. It is not offered while
+one control plane machine is healthy (`lostBlock` in `lib/restore.ts`). The page writes the same ONE `EtcdRestore`
+object, with `source: s3` and `controlPlaneLost: true`; the restore controller and the carried control plane provider
+(`jeffm-automata/cluster-api-provider-rke2`, `agent/RESTOREB-e3p`) delete the control plane machines from before,
+create one machine that restores the snapshot from the bucket before RKE2 starts, and let the others join.
+
+- **Where the list comes from.** The list of snapshots is read from the cluster itself, which is gone. While the
+  cluster answers, the page therefore keeps a copy of the rows that are objects in the S3 bucket in an annotation of
+  the Cluster object on the management cluster (`elemental.suse.com/s3-snapshots`: names, times, sizes, the release;
+  at most 30 rows; written with the user's own right to patch the Cluster, only when the rows differ, never during
+  a restore or an upgrade). No S3 credential reaches the browser and the bucket is never read by the page. This is
+  the one write the page makes without a click.
+- **What the copy cannot show.** Snapshots taken after the page last read the list (with a schedule: the newest
+  ones, unless somebody had the page open), and whether an object it names is still in the bucket. A cluster nobody
+  ever opened in this page with a right to patch the Cluster has no copy. For these cases a snapshot can be named by
+  hand; the controller checks from the management cluster that the bucket holds it before anything is changed.
+  A list published by the restore controller from the bucket itself would have none of these limits; it needs a
+  change of the controller and is not built.
+- **Confirmation**: the statement that the control plane is lost, what is lost (everything after the snapshot; the
+  machines Cluster API still lists, with their disks), what is rebuilt (new machines and node names; same cluster
+  name, address and Rancher cluster; workers kept), lab timings as single samples, what a failure costs, and, for a
+  cluster that was upgraded in place, that new machines start from the node image it was created with. The name of
+  the cluster has to be typed.
+- **Progress and end** as for a restore in place: phases `Validating`, `Rebuilding`, `Verifying`, the controller's
+  message with the provider's phase, and for a failure whether nothing was changed (failed in the checks, or refused
+  by the provider), the control plane was not rebuilt (it may have no machine left), or it was rebuilt but not every
+  node came back.
+- While no control plane machine is healthy and Rancher does not reach the API, the badge reads "Control plane
+  unreachable" and the Provisioning panel and the release say what is true (nothing is provisioned; the release is
+  recorded in the cluster and cannot be read). During any restore the Provisioning panel names the restore.

@@ -1,0 +1,164 @@
+{
+  "_comment": "Restore objects of the rebuild path. The status of b2 (rebuilt, Succeeded), b1 (refused by the control plane provider) and b1c (rebuilt, but the object ended Failed) is what the restore controller wrote in RESTOREB's lab run (lab/restoreb/evidence/run1), unchanged; metadata and spec are written here as the requests were. f-name: the phase and message as the run's log recorded them, the store's address replaced by 192.0.2.6.",
+  "items": [
+    {
+      "apiVersion": "etcdrestore.e3p.io/v1alpha1",
+      "kind": "EtcdRestore",
+      "metadata": {
+        "name": "b2",
+        "namespace": "e3p-t2-4",
+        "creationTimestamp": "2026-12-02T18:31:50Z"
+      },
+      "spec": {
+        "clusterName": "e3p-restoreb-c1",
+        "snapshotName": "on-demand-e3p-restoreb-c1-cp-x9pvf-1796233869",
+        "source": "s3"
+      },
+      "status": {
+        "agentsRestarted": true,
+        "apiDownSince": "2026-12-02T18:32:14Z",
+        "completedAt": "2026-12-02T18:51:26Z",
+        "conditions": [
+          {
+            "lastTransitionTime": "2026-12-02T18:51:26Z",
+            "message": "the control plane was rebuilt from on-demand-e3p-restoreb-c1-cp-x9pvf-1796233869 (s3) on machine e3p-restoreb-c1-cp-97ggw; 4 nodes Ready, 3 control plane machines; removed nodes that no Machine claims: e3p-restoreb-c1-cp-554hd, e3p-restoreb-c1-cp-kcfh8, e3p-restoreb-c1-cp-x9pvf, e3p-restoreb-c1-md-0-nhdcp-mxp4x",
+            "reason": "Restored",
+            "status": "True",
+            "type": "Restored"
+          }
+        ],
+        "controlPlane": "e3p-restoreb-c1-cp",
+        "id": "660dfb48ed",
+        "location": "on-demand-e3p-restoreb-c1-cp-x9pvf-1796233869",
+        "message": "the control plane was rebuilt from on-demand-e3p-restoreb-c1-cp-x9pvf-1796233869 (s3) on machine e3p-restoreb-c1-cp-97ggw; 4 nodes Ready, 3 control plane machines; removed nodes that no Machine claims: e3p-restoreb-c1-cp-554hd, e3p-restoreb-c1-cp-kcfh8, e3p-restoreb-c1-cp-x9pvf, e3p-restoreb-c1-md-0-nhdcp-mxp4x",
+        "pausedCluster": false,
+        "phase": "Succeeded",
+        "phaseStartedAt": "2026-12-02T18:41:57Z",
+        "rebuild": {
+          "machine": "e3p-restoreb-c1-cp-97ggw",
+          "message": "snapshot on-demand-e3p-restoreb-c1-cp-x9pvf-1796233869 was restored on machine e3p-restoreb-c1-cp-97ggw and its node is Ready; the control plane is scaled up to its replicas by ordinary joins.",
+          "phase": "Completed"
+        },
+        "rebuilt": true,
+        "removedNodes": [
+          "e3p-restoreb-c1-cp-554hd",
+          "e3p-restoreb-c1-cp-kcfh8",
+          "e3p-restoreb-c1-cp-x9pvf",
+          "e3p-restoreb-c1-md-0-nhdcp-mxp4x"
+        ],
+        "snapshotChecked": "found",
+        "source": "s3",
+        "startedAt": "2026-12-02T18:33:15Z"
+      }
+    },
+    {
+      "apiVersion": "etcdrestore.e3p.io/v1alpha1",
+      "kind": "EtcdRestore",
+      "metadata": {
+        "name": "b1",
+        "namespace": "e3p-t2-4",
+        "creationTimestamp": "2026-12-02T17:02:40Z"
+      },
+      "spec": {
+        "clusterName": "e3p-restoreb-c1",
+        "snapshotName": "on-demand-e3p-restoreb-c1-cp-7qdm8-1796230764",
+        "source": "s3"
+      },
+      "status": {
+        "apiDownSince": "2026-12-02T17:03:01Z",
+        "completedAt": "2026-12-02T17:07:52Z",
+        "conditions": [
+          {
+            "lastTransitionTime": "2026-12-02T17:07:52Z",
+            "message": "the control plane provider refused to rebuild the control plane: the API server does not answer, but the infrastructure does not report these control plane machines as gone: e3p-restoreb-c1-cp-7hmbj (the infrastructure provider reports it provisioned and ready), e3p-restoreb-c1-cp-rjjnn (the infrastructure provider reports it provisioned and ready), e3p-restoreb-c1-cp-frwfx (the infrastructure provider reports it provisioned and ready). A control plane that is only unreachable from here must not be rebuilt. If the machines are lost or their etcd data is, request the restore with confirmControlPlaneLost. Nothing was changed.",
+            "reason": "Failed",
+            "status": "False",
+            "type": "Restored"
+          }
+        ],
+        "controlPlane": "e3p-restoreb-c1-cp",
+        "id": "86e6fef69e",
+        "location": "on-demand-e3p-restoreb-c1-cp-7qdm8-1796230764",
+        "message": "the control plane provider refused to rebuild the control plane: the API server does not answer, but the infrastructure does not report these control plane machines as gone: e3p-restoreb-c1-cp-7hmbj (the infrastructure provider reports it provisioned and ready), e3p-restoreb-c1-cp-rjjnn (the infrastructure provider reports it provisioned and ready), e3p-restoreb-c1-cp-frwfx (the infrastructure provider reports it provisioned and ready). A control plane that is only unreachable from here must not be rebuilt. If the machines are lost or their etcd data is, request the restore with confirmControlPlaneLost. Nothing was changed.",
+        "pausedCluster": false,
+        "phase": "Failed",
+        "phaseStartedAt": "2026-12-02T17:04:01Z",
+        "rebuild": {
+          "message": "the API server does not answer, but the infrastructure does not report these control plane machines as gone: e3p-restoreb-c1-cp-7hmbj (the infrastructure provider reports it provisioned and ready), e3p-restoreb-c1-cp-rjjnn (the infrastructure provider reports it provisioned and ready), e3p-restoreb-c1-cp-frwfx (the infrastructure provider reports it provisioned and ready). A control plane that is only unreachable from here must not be rebuilt. If the machines are lost or their etcd data is, request the restore with confirmControlPlaneLost. Nothing was changed.",
+          "phase": "Refused"
+        },
+        "snapshotChecked": "found",
+        "source": "s3",
+        "startedAt": "2026-12-02T17:04:01Z"
+      }
+    },
+    {
+      "apiVersion": "etcdrestore.e3p.io/v1alpha1",
+      "kind": "EtcdRestore",
+      "metadata": {
+        "name": "b1c",
+        "namespace": "e3p-t2-4",
+        "creationTimestamp": "2026-12-02T17:08:45Z"
+      },
+      "spec": {
+        "clusterName": "e3p-restoreb-c1",
+        "snapshotName": "on-demand-e3p-restoreb-c1-cp-7qdm8-1796230764",
+        "source": "s3",
+        "controlPlaneLost": true
+      },
+      "status": {
+        "agents": [
+          "e3p-restoreb-c1-md-0-nhdcp-mxp4x"
+        ],
+        "apiDownSince": "2026-12-02T17:09:07Z",
+        "completedAt": "2026-12-02T17:28:35Z",
+        "conditions": [
+          {
+            "lastTransitionTime": "2026-12-02T17:28:35Z",
+            "message": "the control plane was rebuilt from on-demand-e3p-restoreb-c1-cp-7qdm8-1796230764, but rke2-agent could not be restarted on e3p-restoreb-c1-md-0-nhdcp-mxp4x: Job was active longer than specified deadline. Restart it there by hand (systemctl restart rke2-agent).",
+            "reason": "Failed",
+            "status": "False",
+            "type": "Restored"
+          }
+        ],
+        "controlPlane": "e3p-restoreb-c1-cp",
+        "id": "7c2be62ac9",
+        "location": "on-demand-e3p-restoreb-c1-cp-7qdm8-1796230764",
+        "message": "the control plane was rebuilt from on-demand-e3p-restoreb-c1-cp-7qdm8-1796230764, but rke2-agent could not be restarted on e3p-restoreb-c1-md-0-nhdcp-mxp4x: Job was active longer than specified deadline. Restart it there by hand (systemctl restart rke2-agent).",
+        "pausedCluster": false,
+        "phase": "Failed",
+        "phaseStartedAt": "2026-12-02T17:24:20Z",
+        "rebuild": {
+          "machine": "e3p-restoreb-c1-cp-qdggt",
+          "message": "snapshot on-demand-e3p-restoreb-c1-cp-7qdm8-1796230764 was restored on machine e3p-restoreb-c1-cp-qdggt and its node is Ready; the control plane is scaled up to its replicas by ordinary joins.",
+          "phase": "Completed"
+        },
+        "rebuilt": true,
+        "snapshotChecked": "found",
+        "source": "s3",
+        "startedAt": "2026-12-02T17:10:17Z"
+      }
+    },
+    {
+      "apiVersion": "etcdrestore.e3p.io/v1alpha1",
+      "kind": "EtcdRestore",
+      "metadata": {
+        "name": "f-name",
+        "namespace": "e3p-t2-4",
+        "creationTimestamp": "2026-12-02T18:18:33Z"
+      },
+      "spec": {
+        "clusterName": "e3p-restoreb-c1",
+        "snapshotName": "no-such-snapshot-1",
+        "source": "s3",
+        "controlPlaneLost": true
+      },
+      "status": {
+        "phase": "Failed",
+        "apiDownSince": "2026-12-02T18:19:00Z",
+        "completedAt": "2026-12-02T18:19:58Z",
+        "message": "the cluster's API does not answer, and the S3 bucket has no object for snapshot \"no-such-snapshot-1\" (s3://snapshots/e3p-restoreb-c1/no-such-snapshot-1 at 192.0.2.6:19000). Nothing on the cluster was changed."
+      }
+    }
+  ]
+}

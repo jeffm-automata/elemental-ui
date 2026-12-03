@@ -138,11 +138,12 @@ describe('what the page shows of a restore (objects written by the controller in
 
   it('shows a phase it does not know as it is, as the running step', () => {
     const v = restoreViews([{
-      metadata: { name: 'r1' }, spec: { clusterName: 'demo' }, status: { phase: 'Rebuilding', message: 'm' }
+      metadata: { name: 'r1' }, spec: { clusterName: 'demo' }, status: { phase: 'Compacting', message: 'm' }
     }], 'demo')[0];
 
+    // (0.7.4 used "Rebuilding" here; since 0.7.5 the page knows that phase, see restore-lost.test.ts)
     expect(v.state).toBe('running');
-    expect(v.steps[v.steps.length - 1]).toStrictEqual({ phase: 'Rebuilding', state: 'active' });
+    expect(v.steps[v.steps.length - 1]).toStrictEqual({ phase: 'Compacting', state: 'active' });
     expect(v.steps.slice(0, 4).every((s) => s.state === 'waiting')).toBe(true);
   });
 

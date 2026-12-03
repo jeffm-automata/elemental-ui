@@ -25,14 +25,15 @@ import {
   healthCheck, healthCheckFor, healthCheckSummary, lastRotation, oldestCertificates, parseLabels, poolBootstrapPatch, poolLabels,
   relabelledBootstrapTemplate, rotatePatches, rotationProgress, rotationStamp, sameLabels, schedulePatch, sizeText,
   invalidS3, s3Secret, sameS3, snapshotJob, snapshotJobState, snapshotRows, snapshotSchedule, validCron, validMinutes, validRetention,
-  SNAPSHOT_DELETE_LABEL, onDemandSnapshots, pemCertificates, s3CaSecret, snapshotDeleteJob, snapshotDeletes
+  SNAPSHOT_DELETE_LABEL, onDemandSnapshots, pemCertificates, s3CaSecret, snapshotDeleteJob, snapshotDeletes, validSnapshotName
 } from '../lib/manage';
 import {
   HELM_CHARTS_PATH, componentChange, componentConfigPatch, componentRows, componentsOnly, configureBlock, diffLines, parseValues, sameValues, valuesText
 } from '../lib/components';
 import {
-  RESTORE_API, RESTORE_PHASES, confirmed, controlPlaneHealth, durationText, lastUpgradeTime, notPickedUp, restoreBlock, restoreHidden, restoreRequest, restoreViews,
-  rolloutRunning, rowBlock, runningRestore, secondsBetween, serversNotReady
+  REBUILD_PHASES, RESTORE_API, RESTORE_PHASES, SNAPSHOT_RECORD_ANNOTATION, confirmed, controlPlaneHealth, durationText, lastUpgradeTime, lostBlock, notPickedUp,
+  parseSnapshotRecord, restoreBlock, restoreHidden, restoreRequest, restoreViews, rolloutRunning, rowBlock, runningRestore, secondsBetween, serversNotReady,
+  snapshotRecordStale, snapshotRecordValue
 } from '../lib/restore';
 import { LIST_ROUTE, BLANK_CLUSTER } from '../product';
 
@@ -55,6 +56,11 @@ function httpStatus(e) {
  * to them, the pool's MachineHealthCheck, the rotation request and the snapshot schedule on the pool
  * objects, the cluster's one Release (for an upgrade, and for the values of its charts), a Job that takes
  * or deletes a snapshot, the one EtcdRestore object that asks for a restore from a snapshot, and the deletion of the Cluster. Everything else is done by the controllers. Kubeconfig, members and projects are Rancher's own functions.
+ *
+ * One write happens without a click: the copy of the list of S3 snapshots in an annotation of the Cluster
+ * object (lib/restore.ts, SNAPSHOT_RECORD_ANNOTATION), when the list the cluster reports differs from the copy.
+ * It is what a rebuild after the loss of every control plane machine is chosen from, when the cluster itself
+ * cannot be asked any more.
  */
 export default {
   name: 'Elemental3ClusterDetail',
@@ -124,6 +130,12 @@ export default {
       // Row (node/name/location) whose restore waits for confirmation, and the cluster name typed to confirm
       confirmRestore:        '',
       restoreTyped:          '',
+      // Rebuild of a lost control plane: the snapshot name that waits for confirmation, and a name typed by hand
+      confirmLost:           '',
+      lostOther:             '',
+      // true / false: the user may write the copy of the snapshot list on the Cluster object; undefined: not asked yet
+      canRecord:             undefined,
+      recordError:           '',
       // HelmChart objects of the workload cluster; null: not read yet or not readable
       helmCharts:            null,
       helmChartsError:       '',
@@ -252,6 +264,10 @@ export default {
       // A restore stops and starts every server: neither provisioning nor an error
       if (this.activeRestore && s !== 'deleting') {
         return 'restoring';
+      }
+      // No control plane machine is healthy and Rancher does not reach the API: nothing is being provisioned
+      if (this.controlPlaneLost && !this.rancherReady && s !== 'deleting') {
+        return 'unreachable';
       }
       // An upgrade restarts the control plane, and Rancher loses the cluster for minutes: that is not provisioning
       if (this.upgradeRunning && s !== 'deleting') {
@@ -504,6 +520,68 @@ export default {
 
     controlPlaneHealth() {
       return controlPlaneHealth(this.machines, this.controlPlane);
+    },
+
+    // ---- rebuild after the loss of every control plane machine ----
+
+    /** The copy of the S3 rows this page keeps on the Cluster object; null when there is none */
+    snapshotRecord() {
+      return parseSnapshotRecord(this.cluster);
+    },
+
+    /** Why the rebuild is not offered ('' when it is). `notLost` whenever one control plane machine is healthy. */
+    lostBlock() {
+      return lostBlock({
+        api:            this.restoreApi,
+        canCreate:      this.canRestore,
+        restoreRunning: !!this.activeRestore,
+        health:         this.controlPlaneHealth,
+        reachable:      this.rancherReady,
+        s3Target:       !!this.schedule.s3Config,
+        deleting:       !!this.cluster?.metadata?.deletionTimestamp,
+      });
+    },
+
+    /** No control plane machine is healthy on a cluster that had a control plane, and no restore runs */
+    controlPlaneLost() {
+      return this.controlPlaneHealth?.lost === true && !this.activeRestore;
+    },
+
+    lostBlockText() {
+      const b = this.lostBlock;
+
+      return b && !['notLost', 'unknown', 'noController', 'noRight', 'restoreRunning'].includes(b) ? this.t(`elemental3.restore.lost.block.${ b }`) : '';
+    },
+
+    /** The snapshot a rebuild waits to be confirmed for: a row of the copy, or the name typed by hand */
+    lostCandidate() {
+      if (!this.confirmLost) {
+        return undefined;
+      }
+
+      return (this.snapshotRecord?.rows || []).find((r) => r.name === this.confirmLost) || {
+        name: this.confirmLost, s3: true, created: '', size: 0, location: '', typed: true
+      };
+    },
+
+    lostOtherValid() {
+      return validSnapshotName(this.lostOther.trim());
+    },
+
+    /**
+     * The release the cluster ran when the copy was written, when it is not the one its machines are created
+     * from: a rebuilt control plane starts from the node image of the older release. '' otherwise.
+     */
+    lostReleaseBehind() {
+      const ran = this.snapshotRecord?.release || '';
+      const created = this.createdFrom?.version || '';
+
+      return ran && created && ran !== created ? { ran, created } : null;
+    },
+
+    /** The release cannot be read: it is recorded in the cluster itself, and Rancher does not reach a cluster it had imported */
+    releaseUnreadable() {
+      return !this.release && !!this.rancherCluster && !this.rancherReady && (!!this.activeRestore || this.controlPlaneHealth?.initialized === true);
     },
 
     /** Everything the page looks at before it offers a restore (lib/restore.ts, restoreBlock) */
@@ -805,6 +883,9 @@ export default {
 
     /** A restore has ended: what the page read from the cluster before is from another time */
     activeRestore(neu, old) {
+      if (neu) {
+        this.closeLost();
+      }
       if (old && !neu) {
         this.snapshotsRead = 0;
         this.helmChartsRead = 0;
@@ -1040,6 +1121,7 @@ export default {
       try {
         this.snapshots = (await this.workload('get', SNAPSHOT_FILES_PATH))?.items || [];
         this.snapshotsError = '';
+        await this.keepSnapshotRecord();
       } catch (e) {
         this.snapshots = null;
         this.snapshotsError = httpStatus(e) === 403 ? this.t('elemental3.rights.missing', { right: 'list etcdsnapshotfiles.k3s.cattle.io' }) : errorText(e);
@@ -1057,6 +1139,30 @@ export default {
         this.snapshotDeleteJobs = jobs?.items || [];
       } catch (e) {
         this.snapshotDeleteJobs = [];
+      }
+    },
+
+    /**
+     * Keeps the copy of the S3 rows on the Cluster object (management cluster) equal to what the cluster lists:
+     * a merge patch of one annotation, with the user's own rights, only when the rows differ. Not while a
+     * restore, an upgrade or a deletion runs: the list is not trustworthy then. A failure is shown, never thrown.
+     */
+    async keepSnapshotRecord() {
+      if (this.canRecord !== true || !this.snapshots || !this.rancherReady || !this.cluster || this.cluster.metadata?.deletionTimestamp || this.activeRestore || this.upgradeRunning || !this.schedule.s3Config) {
+        return;
+      }
+      const release = this.currentRelease?.version || '';
+
+      if (!snapshotRecordStale(this.cluster, this.snapshotList, release)) {
+        return;
+      }
+      try {
+        const value = snapshotRecordValue(this.snapshotList, release, new Date().toISOString());
+
+        this.cluster = await this.mgmt('patch', objectPath(API.cluster, this.namespace, this.name), { metadata: { annotations: { [SNAPSHOT_RECORD_ANNOTATION]: value } } }, 'application/merge-patch+json');
+        this.recordError = '';
+      } catch (e) {
+        this.recordError = errorText(e);
       }
     },
 
@@ -1091,7 +1197,7 @@ export default {
       const mdName = this.machineDeployments[0]?.metadata?.name;
       const cpName = this.cluster.spec?.controlPlaneRef?.name;
       const workerMachine = (this.machines || []).find((m) => !('cluster.x-k8s.io/control-plane' in (m.metadata?.labels || {})))?.metadata?.name;
-      const [md, cp, del, rm, tpl, mhc, boot, restore] = await Promise.all([
+      const [md, cp, del, rm, tpl, mhc, boot, restore, record] = await Promise.all([
         mdName ? this.review(MGMT_API, API.md, 'patch', mdName) : Promise.resolve(null),
         this.review(MGMT_API, API.controlPlane, 'patch', cpName),
         this.review(MGMT_API, API.cluster, 'delete', this.name),
@@ -1100,9 +1206,11 @@ export default {
         this.review(MGMT_API, MHC_API, 'create'),
         this.review(MGMT_API, API.bootstrap, 'create'),
         this.review(MGMT_API, RESTORE_API, 'create'),
+        this.review(MGMT_API, API.cluster, 'patch', this.name),
       ]);
 
       this.canRestore = restore;
+      this.canRecord = record;
 
       this.can = {
         scaleWorkers:      md === true,
@@ -1119,6 +1227,8 @@ export default {
       mark('scaleControlPlane', cp, API.controlPlane, 'patch');
       mark('deleteCluster', del, API.cluster, 'delete');
       mark('replaceMachine', rm, READ_API.machine, 'delete');
+      // The snapshots were read before the rights were known
+      await this.keepSnapshotRecord();
     },
 
     /**
@@ -1529,8 +1639,76 @@ export default {
     },
 
     /** What a phase of the backend means; '' for a phase this page does not know */
-    restorePhaseText(phase) {
+    restorePhaseText(phase, rebuilding) {
+      if (rebuilding) {
+        return REBUILD_PHASES.includes(phase) ? this.t(`elemental3.restore.rebuildPhase.${ phase }`, {}, true) : '';
+      }
+
       return RESTORE_PHASES.includes(phase) ? this.t(`elemental3.restore.phase.${ phase }`, {}, true) : '';
+    },
+
+    /** "object in the S3 bucket" / "file on a control plane node" */
+    restoreSourceText(r) {
+      return this.t(`elemental3.restore.source.${ r.source === 's3' ? 's3' : 'local' }`);
+    },
+
+    /** The small print under the progress: sentences joined by one space each */
+    restoreSmallPrint(r) {
+      return [
+        this.t('elemental3.restore.runningNote', {
+          name: r.name, requested: this.short(r.requested), elapsed: this.restoreElapsed
+        }),
+        r.started ? this.t(r.rebuilding ? 'elemental3.restore.rebuildAskedAt' : 'elemental3.restore.stoppedAt', { time: this.short(r.started) }) : '',
+        r.agents.length ? this.t('elemental3.restore.agents', { count: r.agents.length }) : '',
+      ].map((x) => `${ x }`.trim()).filter((x) => !!x).join(' ');
+    },
+
+    // ---- rebuild after the loss of every control plane machine ----
+
+    openLost(name) {
+      this.confirmLost = `${ name || '' }`.trim();
+      this.restoreTyped = '';
+    },
+
+    closeLost() {
+      this.confirmLost = '';
+      this.restoreTyped = '';
+    },
+
+    /**
+     * Rebuild: the same ONE EtcdRestore object, for an object in the S3 bucket and with the statement that the
+     * control plane is lost. Everything is read again right before: the path does not exist while one control
+     * plane machine is healthy.
+     */
+    async startLostRestore() {
+      const sn = this.lostCandidate;
+
+      if (this.busy || !sn || !this.restoreConfirmed) {
+        return;
+      }
+      this.busy = 'restore';
+      this.actionError = '';
+      try {
+        await this.load();
+        if (this.lostBlock) {
+          this.actionError = this.t('elemental3.restore.failedToStart', { error: this.lostBlockText || this.t(`elemental3.restore.lost.block.${ this.lostBlock }`, {}, true) }, true);
+          this.closeLost();
+        } else {
+          await this.mgmt('post', collectionPath(RESTORE_API, this.namespace), restoreRequest(this.name, this.namespace, { name: sn.name, s3: true }, Date.now().toString(36), true));
+          this.closeLost();
+          await this.loadRestores();
+        }
+      } catch (e) {
+        const status = httpStatus(e);
+
+        if (status === 403 || status === 404) {
+          this.canRestore = status === 403 ? false : this.canRestore;
+          this.restoreApi = status === 404 ? 'absent' : this.restoreApi;
+        }
+        this.actionError = this.t('elemental3.restore.failedToStart', { error: errorText(e) }, true);
+      } finally {
+        this.busy = '';
+      }
     },
 
     restoreRoleText(role) {
@@ -1760,7 +1938,7 @@ export default {
 
     stateColor(state) {
       return {
-        done: 'bg-success', ready: 'bg-success', applied: 'bg-success', succeeded: 'bg-success', ok: 'bg-success', active: 'bg-info', running: 'bg-info', requested: 'bg-info', provisioning: 'bg-info', upgrading: 'bg-info', configuring: 'bg-info', restoring: 'bg-warning', inProgress: 'bg-info', pending: 'bg-info', error: 'bg-error', failed: 'bg-error', deleting: 'bg-warning'
+        done: 'bg-success', ready: 'bg-success', applied: 'bg-success', succeeded: 'bg-success', ok: 'bg-success', active: 'bg-info', running: 'bg-info', requested: 'bg-info', provisioning: 'bg-info', upgrading: 'bg-info', configuring: 'bg-info', restoring: 'bg-warning', unreachable: 'bg-error', inProgress: 'bg-info', pending: 'bg-info', error: 'bg-error', failed: 'bg-error', deleting: 'bg-warning'
       }[state] || 'bg-darker';
     },
 
@@ -1774,6 +1952,10 @@ export default {
       }
 
       return list.length === 1 ? list[0].version : list.map((r) => this.t('elemental3.versions.onNodes', { version: r.version, count: r.nodes })).join(', ');
+    },
+
+    sizeOf(bytes) {
+      return sizeText(bytes);
     },
 
     short(ts) {
@@ -1815,7 +1997,7 @@ export default {
           class="text-muted"
         >
           {{ t('elemental3.detail.endpoint') }}: <span data-testid="elemental3-detail-endpoint">{{ endpoint || t('elemental3.detail.endpointPending') }}</span>
-          <template v-if="currentRelease">
+          <template v-if="currentRelease && !releaseUnreadable">
             &nbsp;·&nbsp; {{ t('elemental3.release.title') }}: <span data-testid="elemental3-detail-release">{{ currentRelease.version }}</span>
           </template>
           <template v-if="runningText">
@@ -1944,7 +2126,13 @@ export default {
         v-if="activeRestore"
         color="warning"
         data-testid="elemental3-detail-restoring"
-        :label="t('elemental3.restore.pageBanner', { snapshot: activeRestore.snapshot, phase: activeRestore.phase || t('elemental3.restore.phase.requested') })"
+        :label="t(activeRestore.rebuilding ? 'elemental3.restore.pageBannerRebuild' : 'elemental3.restore.pageBanner', { snapshot: activeRestore.snapshot, phase: activeRestore.phase || t('elemental3.restore.phase.requested') })"
+      />
+      <Banner
+        v-else-if="controlPlaneLost && !rancherReady"
+        color="error"
+        data-testid="elemental3-detail-control-plane-lost"
+        :label="t('elemental3.restore.lost.pageBanner', { healthy: controlPlaneHealth.healthy, total: controlPlaneHealth.total })"
       />
       <Banner
         v-for="(p, i) in problemList"
@@ -2041,14 +2229,24 @@ export default {
           data-testid="elemental3-progress-waiting"
         >
           <i
-            v-if="waitingFor.state !== 'error'"
+            v-if="controlPlaneLost && !rancherReady"
+            class="icon icon-error text-error"
+          />
+          <i
+            v-else-if="waitingFor.state !== 'error'"
             class="icon icon-spinner icon-spin"
           />
           <i
             v-else
             class="icon icon-error text-error"
           />
-          <template v-if="upgradeRunning && waitingFor.key === 'rancher'">
+          <template v-if="activeRestore">
+            <b data-testid="elemental3-progress-during-restore">{{ t(activeRestore.rebuilding ? 'elemental3.progress.duringRebuild' : 'elemental3.progress.duringRestore') }}</b>
+          </template>
+          <template v-else-if="controlPlaneLost && !rancherReady">
+            <b data-testid="elemental3-progress-lost">{{ t('elemental3.progress.controlPlaneLost') }}</b>
+          </template>
+          <template v-else-if="upgradeRunning && waitingFor.key === 'rancher'">
             <b>{{ t('elemental3.progress.duringUpgrade') }}</b>
           </template>
           <template v-else>
@@ -2103,13 +2301,28 @@ export default {
               class="e3-version"
               data-testid="elemental3-release-current"
             >
-              {{ currentRelease ? currentRelease.version : t('elemental3.release.unknown') }}
+              <template v-if="releaseUnreadable">
+                {{ t(activeRestore ? 'elemental3.release.unreadableRestore' : 'elemental3.release.unreadable') }}
+              </template>
+              <template v-else>
+                {{ currentRelease ? currentRelease.version : t('elemental3.release.unknown') }}
+              </template>
             </div>
             <div class="text-muted">
               {{ t('elemental3.release.oneVersion') }}
             </div>
             <div
-              v-if="currentRelease"
+              v-if="releaseUnreadable"
+              class="text-muted e3-small"
+              data-testid="elemental3-release-unreadable"
+            >
+              {{ t('elemental3.release.unreadableNote') }}
+              <template v-if="createdFrom">
+                {{ t('elemental3.release.createdWith', { version: createdFrom.version }) }}
+              </template>
+            </div>
+            <div
+              v-else-if="currentRelease"
               class="text-muted e3-small"
             >
               {{ currentRelease.registry }}
@@ -2190,7 +2403,7 @@ export default {
           :label="t('elemental3.release.interrupted', { time: short(lastWorkloadRead) })"
         />
         <Banner
-          v-else-if="!rancherReady"
+          v-else-if="!rancherReady && !releaseUnreadable"
           color="info"
           :label="t('elemental3.release.notReady')"
         />
@@ -2896,12 +3109,155 @@ export default {
             :data-reason="restoreBlock"
             :label="restoreBlockText"
           />
-          <Banner
+          <section
             v-else-if="restoreBlock === 'controlPlaneLost'"
-            color="error"
-            data-testid="elemental3-restore-control-plane-lost"
-            :label="restoreBlockText"
-          />
+            class="e3-panel e3-danger"
+            data-testid="elemental3-restore-lost"
+            :data-block="lostBlock"
+          >
+            <h4>{{ t('elemental3.restore.lost.title', { healthy: controlPlaneHealth.healthy, total: controlPlaneHealth.total }) }}</h4>
+            <p>{{ t('elemental3.restore.lost.what') }}</p>
+            <p
+              v-if="lostBlockText"
+              class="text-error"
+              data-testid="elemental3-restore-lost-blocked"
+            >
+              {{ lostBlockText }}
+            </p>
+            <template v-if="lostBlock !== 'noS3Target' && lostBlock !== 'deleting'">
+              <p
+                v-if="snapshotRecord"
+                data-testid="elemental3-lost-record-note"
+              >
+                {{ t('elemental3.restore.lost.recorded', { count: snapshotRecord.rows.length, time: short(snapshotRecord.at) }) }}
+              </p>
+              <p
+                v-else
+                data-testid="elemental3-lost-record-none"
+              >
+                {{ t('elemental3.restore.lost.noRecord') }}
+              </p>
+              <table
+                v-if="snapshotRecord && snapshotRecord.rows.length"
+                class="e3-table"
+                data-testid="elemental3-lost-snapshots"
+              >
+                <thead>
+                  <tr>
+                    <th>{{ t('elemental3.snapshots.name') }}</th>
+                    <th>{{ t('elemental3.snapshots.created') }}</th>
+                    <th>{{ t('elemental3.snapshots.size') }}</th>
+                    <th>{{ t('elemental3.snapshots.location') }}</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="sn in snapshotRecord.rows"
+                    :key="sn.name"
+                    data-testid="elemental3-lost-snapshot"
+                  >
+                    <td>{{ sn.name }}</td>
+                    <td>{{ short(sn.created) }}</td>
+                    <td>{{ sizeOf(sn.size) }}</td>
+                    <td>{{ sn.location }}</td>
+                    <td class="e3-actions">
+                      <button
+                        type="button"
+                        class="btn btn-sm role-secondary"
+                        :disabled="!!busy || !!lostBlock || confirmLost === sn.name"
+                        :title="lostBlockText"
+                        data-testid="elemental3-lost-rebuild"
+                        @click="openLost(sn.name)"
+                      >
+                        {{ t('elemental3.restore.lost.action') }}
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              <div class="e3-setting">
+                <label>{{ t('elemental3.restore.lost.other') }}
+                  <input
+                    v-model="lostOther"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck="false"
+                    class="e3-restore-name"
+                    data-testid="elemental3-lost-other-name"
+                  >
+                </label>
+                <button
+                  type="button"
+                  class="btn btn-sm role-secondary ml-10"
+                  :disabled="!!busy || !!lostBlock || !lostOtherValid"
+                  data-testid="elemental3-lost-other-rebuild"
+                  @click="openLost(lostOther)"
+                >
+                  {{ t('elemental3.restore.lost.action') }}
+                </button>
+                <div class="text-muted e3-small">
+                  {{ t('elemental3.restore.lost.otherNote') }}
+                </div>
+              </div>
+              <div
+                v-if="lostCandidate"
+                class="e3-panel e3-danger mb-0"
+                data-testid="elemental3-lost-confirm"
+              >
+                <h4>{{ t('elemental3.restore.lost.confirm.title', { cluster: name, snapshot: lostCandidate.name }) }}</h4>
+                <p>{{ lostCandidate.typed ? t('elemental3.restore.lost.confirm.typedName') : t('elemental3.restore.lost.confirm.fromRecord', { created: short(lostCandidate.created), location: lostCandidate.location }) }}</p>
+                <ul>
+                  <li><b>{{ t('elemental3.restore.lost.confirm.statement') }}</b></li>
+                  <li><b>{{ lostCandidate.typed ? t('elemental3.restore.lost.confirm.lostTyped') : t('elemental3.restore.lost.confirm.lost', { created: short(lostCandidate.created) }) }}</b></li>
+                  <li>{{ t('elemental3.restore.lost.confirm.deleted', { total: controlPlaneHealth.total }) }}</li>
+                  <li>{{ t('elemental3.restore.lost.confirm.rebuilt') }}</li>
+                  <li>{{ t('elemental3.restore.lost.confirm.workers') }}</li>
+                  <li
+                    v-if="lostReleaseBehind"
+                    data-testid="elemental3-lost-release-behind"
+                  >
+                    <b>{{ t('elemental3.restore.lost.confirm.releaseBehind', lostReleaseBehind) }}</b>
+                  </li>
+                  <li>{{ t('elemental3.restore.lost.confirm.measured') }}</li>
+                  <li>{{ t('elemental3.restore.lost.confirm.ifItFails') }}</li>
+                </ul>
+                <label>{{ t('elemental3.restore.confirm.type', { cluster: name }) }}
+                  <input
+                    v-model="restoreTyped"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck="false"
+                    class="e3-restore-name"
+                    data-testid="elemental3-lost-confirm-name"
+                    @keyup.enter="startLostRestore"
+                  >
+                </label>
+                <div class="mt-10">
+                  <button
+                    type="button"
+                    class="btn bg-error"
+                    :disabled="!!busy || !restoreConfirmed || !!lostBlock"
+                    data-testid="elemental3-lost-confirm-apply"
+                    @click="startLostRestore"
+                  >
+                    {{ t('elemental3.restore.lost.confirm.apply') }}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn role-secondary ml-10"
+                    data-testid="elemental3-lost-confirm-cancel"
+                    @click="closeLost"
+                  >
+                    {{ t('generic.cancel') }}
+                  </button>
+                </div>
+              </div>
+            </template>
+            <p class="text-muted e3-small mb-0">
+              {{ t('elemental3.restore.lost.note') }}
+            </p>
+          </section>
           <section
             v-if="activeRestore"
             class="e3-panel e3-restore"
@@ -2910,7 +3266,7 @@ export default {
             :data-phase="activeRestore.phase"
           >
             <h4>
-              {{ t('elemental3.restore.running', { snapshot: activeRestore.snapshot, source: t(`elemental3.restore.source.${ activeRestore.source === 's3' ? 's3' : 'local' }`) }) }}
+              {{ t(activeRestore.rebuilding ? 'elemental3.restore.runningRebuild' : 'elemental3.restore.running', { snapshot: activeRestore.snapshot, source: restoreSourceText(activeRestore) }) }}
               <span
                 class="badge-state ml-5"
                 :class="stateColor(activeRestore.state)"
@@ -2930,7 +3286,7 @@ export default {
                   :class="stateColor(st.state)"
                 >{{ t(`elemental3.progress.state.${ st.state }`) }}</span>
                 <span class="e3-phase-title">{{ st.phase }}</span>
-                <span class="text-muted">{{ restorePhaseText(st.phase) }}</span>
+                <span class="text-muted">{{ restorePhaseText(st.phase, activeRestore.rebuilding) }}</span>
               </li>
             </ol>
             <p
@@ -2983,10 +3339,11 @@ export default {
                 </tr>
               </tbody>
             </table>
-            <p class="text-muted e3-small mb-0">
-              {{ t('elemental3.restore.runningNote', { name: activeRestore.name, requested: short(activeRestore.requested), elapsed: restoreElapsed }) }}
-              <span v-if="activeRestore.started">{{ t('elemental3.restore.stoppedAt', { time: short(activeRestore.started) }) }}</span>
-              <span v-if="activeRestore.agents.length"> {{ t('elemental3.restore.agents', { count: activeRestore.agents.length }) }}</span>
+            <p
+              class="text-muted e3-small mb-0"
+              data-testid="elemental3-restore-small-print"
+            >
+              {{ restoreSmallPrint(activeRestore) }}
             </p>
           </section>
           <Banner
@@ -2998,14 +3355,14 @@ export default {
           >
             <div>
               <p>
-                <b>{{ t(`elemental3.restore.final.${ lastRestore.state }`, { snapshot: lastRestore.snapshot, source: t(`elemental3.restore.source.${ lastRestore.source === 's3' ? 's3' : 'local' }`) }) }}</b>
+                <b>{{ t(`elemental3.restore.${ lastRestore.rebuilding ? 'finalRebuild' : 'final' }.${ lastRestore.state }`, { snapshot: lastRestore.snapshot, source: restoreSourceText(lastRestore) }) }}</b>
                 <span class="text-muted">{{ t('elemental3.restore.finalTimes', { requested: short(lastRestore.requested), completed: short(lastRestore.completed), duration: restoreDuration(lastRestore) }) }}</span>
               </p>
               <p
                 v-if="lastRestore.state === 'failed'"
                 data-testid="elemental3-restore-outcome"
               >
-                <b>{{ t(`elemental3.restore.outcome.${ lastRestore.outcome }`) }}</b>
+                <b>{{ t(`elemental3.restore.outcome.${ lastRestore.outcome === 'unchanged' && lastRestore.rebuilding ? 'unchangedRebuild' : lastRestore.outcome }`) }}</b>
               </p>
               <p data-testid="elemental3-restore-result-message">
                 {{ lastRestore.message }}
@@ -3033,7 +3390,8 @@ export default {
           <Banner
             v-else-if="!rancherReady"
             color="info"
-            :label="t('elemental3.snapshots.notImported')"
+            data-testid="elemental3-snapshots-away"
+            :label="t(controlPlaneHealth && controlPlaneHealth.initialized && rancherCluster ? 'elemental3.snapshots.notReachable' : 'elemental3.snapshots.notImported')"
           />
           <Banner
             v-else-if="snapshotsError"
@@ -3236,6 +3594,26 @@ export default {
             class="text-muted e3-small"
           >
             {{ t('elemental3.restore.note') }}
+          </p>
+          <p
+            v-if="!restoreHidden && schedule.s3Config && !controlPlaneLost"
+            class="text-muted e3-small"
+            data-testid="elemental3-snapshot-record"
+            :data-count="snapshotRecord ? snapshotRecord.rows.length : 0"
+          >
+            <template v-if="snapshotRecord">
+              {{ t('elemental3.restore.record.kept', { count: snapshotRecord.rows.length, time: short(snapshotRecord.at) }) }}
+            </template>
+            <template v-else>
+              {{ t('elemental3.restore.record.none') }}
+            </template>
+            <template v-if="canRecord === false">
+              {{ t('elemental3.restore.record.cannot') }}
+            </template>
+            <span
+              v-if="recordError"
+              class="text-error"
+            >{{ t('elemental3.restore.record.failed', { error: recordError }) }}</span>
           </p>
         </Tab>
 

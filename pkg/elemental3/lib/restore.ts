@@ -1,5 +1,6 @@
 /**
- * Restore of a cluster's etcd from a snapshot (manage journey 04), with the control plane intact.
+ * Restore of a cluster's etcd from a snapshot (manage journey 04): in place, with the control plane intact,
+ * and after the loss of every control plane machine, from the S3 store (the control plane is rebuilt).
  *
  * The work is done by a controller on the management cluster; this page creates ONE object for it,
  * `EtcdRestore` (etcdrestore.e3p.io/v1alpha1) in the namespace of the Cluster, and shows the object's
@@ -21,6 +22,8 @@ export const RESTORE_CREATED_BY = 'elemental.suse.com/created-by';
 
 /** Phases the backend goes through, in order. Succeeded and Failed are final: an object is never run twice. */
 export const RESTORE_PHASES = ['Validating', 'Arming', 'Restoring', 'Verifying'];
+/** Phases of a restore that rebuilds a lost control plane: the control plane provider does the middle one */
+export const REBUILD_PHASES = ['Validating', 'Rebuilding', 'Verifying'];
 const FINAL = ['Succeeded', 'Failed'];
 
 /** Seconds after which a request without any status is reported as not picked up by the controller */
@@ -38,9 +41,13 @@ export function restoreName(clusterName: string, stamp: string): string {
  * node asks for that file (`local`), a row in the bucket for the object (`s3`); the backend never has to
  * guess which of the two the user clicked. Throws for a name that is not a plain snapshot name.
  */
-export function restoreRequest(clusterName: string, namespace: string, row: { name: string; s3: boolean }, stamp: string): any {
+export function restoreRequest(clusterName: string, namespace: string, row: { name: string; s3: boolean }, stamp: string, controlPlaneLost = false): any {
   if (!validSnapshotName(row.name)) {
     throw new Error(`not a snapshot name: ${ row.name }`);
+  }
+  // A lost control plane has no node files: only the bucket can be the source
+  if (controlPlaneLost && !row.s3) {
+    throw new Error('a lost control plane can only be rebuilt from a snapshot in the S3 bucket');
   }
 
   return {
@@ -49,8 +56,10 @@ export function restoreRequest(clusterName: string, namespace: string, row: { na
     metadata:   {
       name: restoreName(clusterName, stamp), namespace, labels: { [RESTORE_CREATED_BY]: 'elemental3-ui' }
     },
+    // controlPlaneLost is the user's statement that every control plane machine, or its etcd data, is lost. The
+    // backend looks at it only when the API of the cluster does not answer.
     spec: {
-      clusterName, snapshotName: row.name, source: row.s3 ? 's3' : 'local'
+      clusterName, snapshotName: row.name, source: row.s3 ? 's3' : 'local', ...(controlPlaneLost ? { controlPlaneLost: true } : {})
     },
   };
 }
@@ -63,13 +72,26 @@ export type RestoreState = 'requested' | 'running' | 'succeeded' | 'failed';
  * - dataFromBefore: the servers were stopped, the restore did not happen, and the cluster runs again with the
  *   data it had ("The cluster runs with the data from before.")
  * - restoredIncomplete: etcd WAS restored from the snapshot, but not every node came back
+ * Of a restore that rebuilds a lost control plane:
+ * - refused: the control plane provider did not rebuild, because its checks did not confirm the loss; nothing changed
+ * - rebuildFailed: the control plane was not rebuilt; the machines from before may be deleted already
+ * - rebuiltIncomplete: the control plane WAS rebuilt from the snapshot, but not every node came back
  * - unknown: the backend did not say
  */
-export type FailureOutcome = '' | 'unchanged' | 'dataFromBefore' | 'restoredIncomplete' | 'unknown';
+export type FailureOutcome = '' | 'unchanged' | 'dataFromBefore' | 'restoredIncomplete' | 'refused' | 'rebuildFailed' | 'rebuiltIncomplete' | 'unknown';
 
 export function failureOutcome(message: string): FailureOutcome {
   if (message.includes('Nothing on the cluster was changed')) {
     return 'unchanged';
+  }
+  if (message.startsWith('the control plane provider refused to rebuild')) {
+    return 'refused';
+  }
+  if (message.startsWith('the rebuild of the control plane failed') || message.startsWith('the control plane provider did not')) {
+    return 'rebuildFailed';
+  }
+  if (message.startsWith('the control plane was rebuilt from')) {
+    return 'rebuiltIncomplete';
   }
   if (message.includes('The cluster runs with the data from before')) {
     return 'dataFromBefore';
@@ -110,10 +132,16 @@ export interface RestoreView {
   /** Agent nodes whose rke2-agent is restarted */
   agents: string[];
   requested: string;
-  /** When the servers were told to stop: from then on the cluster is being changed. '' before that */
+  /** When the servers were told to stop, or the rebuild was asked for: from then on the cluster is being changed. '' before that */
   started: string;
   completed: string;
   steps: RestoreStep[];
+  /** The request states that the control plane is lost */
+  lost: boolean;
+  /** The restore rebuilds the control plane (the API of the cluster did not answer); false for a restore in place */
+  rebuilding: boolean;
+  /** What the control plane provider reported last about the rebuild, unchanged; null when it has not been asked */
+  rebuild: { phase: string; message: string; machine: string } | null;
 }
 
 function view(obj: any): RestoreView {
@@ -121,10 +149,21 @@ function view(obj: any): RestoreView {
   const phase = `${ st.phase || '' }`;
   const message = `${ st.message || '' }`;
   const state: RestoreState = phase === 'Succeeded' ? 'succeeded' : (phase === 'Failed' ? 'failed' : (phase ? 'running' : 'requested'));
-  const at = RESTORE_PHASES.indexOf(phase);
+  const servers = Array.isArray(st.servers) ? st.servers : [];
+  const rebuild = st.rebuild && typeof st.rebuild === 'object' ? {
+    phase: `${ st.rebuild.phase || '' }`, message: `${ st.rebuild.message || '' }`, machine: `${ st.rebuild.machine || '' }`
+  } : null;
+  const lost = obj?.spec?.controlPlaneLost === true;
+  // The backend decides which of the two it is: it rebuilds only when the API does not answer. Until it has
+  // decided (Validating, no server armed) a request that states the loss is shown as a rebuild.
+  // A request that ended before a server was armed because the API did not answer was on its way to a rebuild too.
+  const rebuilding = phase === 'Rebuilding' || !!rebuild || st.rebuilt === true || !!st.controlPlane ||
+    (!servers.length && (!!st.apiDownSince || (lost && ['', 'Validating'].includes(phase))));
+  const phases = rebuilding ? REBUILD_PHASES : RESTORE_PHASES;
+  const at = phases.indexOf(phase);
   // A phase this page does not know (a later backend) is shown as it is, as the step that runs
   const steps: RestoreStep[] = FINAL.includes(phase) ? [] : [
-    ...RESTORE_PHASES.map((p, i): RestoreStep => ({ phase: p, state: at < 0 ? 'waiting' : (i < at ? 'done' : (i === at ? 'active' : 'waiting')) })),
+    ...phases.map((p, i): RestoreStep => ({ phase: p, state: at < 0 ? 'waiting' : (i < at ? 'done' : (i === at ? 'active' : 'waiting')) })),
     ...(phase && at < 0 ? [{ phase, state: 'active' } as RestoreStep] : []),
   ];
 
@@ -136,7 +175,7 @@ function view(obj: any): RestoreView {
     state,
     message,
     outcome:  state === 'failed' ? failureOutcome(message) : '',
-    servers:  (Array.isArray(st.servers) ? st.servers : []).map((s: any): RestoreServer => {
+    servers:  servers.map((s: any): RestoreServer => {
       const result = `${ s?.result || '' }`;
 
       return {
@@ -148,6 +187,9 @@ function view(obj: any): RestoreView {
     started:   `${ st.startedAt || '' }`,
     completed: `${ st.completedAt || '' }`,
     steps,
+    lost,
+    rebuilding,
+    rebuild,
   };
 }
 
@@ -377,4 +419,139 @@ export function rowBlock(row: SnapshotRow, nodeNames: string[] | null, upgradedA
 /** The confirmation is given by typing the cluster's name, exactly */
 export function confirmed(typed: string, clusterName: string): boolean {
   return !!clusterName && typed.trim() === clusterName;
+}
+
+// ---- Restore after the loss of every control plane machine ----
+
+/**
+ * The list of snapshots is read from the cluster itself (RKE2's ETCDSnapshotFile objects), so it is gone with
+ * the control plane. While the cluster answers, this page therefore keeps a copy of the rows that are objects
+ * in the S3 bucket on the management cluster: one annotation on the Cluster object, written with the user's
+ * own rights. No S3 credential is involved: the copy holds names, times and sizes, as the cluster listed them.
+ *
+ * What the copy cannot show: a snapshot taken after this page last read the list with a user who may write
+ * the annotation (so, with a schedule, usually the newest ones), and whether an object it names is still in
+ * the bucket (retention deletes them). The backend checks the bucket before it changes anything.
+ */
+export const SNAPSHOT_RECORD_ANNOTATION = 'elemental.suse.com/s3-snapshots';
+/** Rows kept, newest first: an annotation is not a database */
+export const SNAPSHOT_RECORD_MAX = 30;
+
+export interface SnapshotRecord {
+  /** When the page read the list it copied */
+  at: string;
+  /** Release the cluster ran then, as the Lifecycle Manager reported it; '' when not known */
+  release: string;
+  rows: SnapshotRow[];
+}
+
+/** The rows worth keeping: usable objects in the bucket with a plain name, newest first, one per name */
+function recordRows(rows: SnapshotRow[]): { n: string; c: string; s: number; l: string }[] {
+  const seen: Record<string, boolean> = {};
+
+  return [...rows].filter((r) => r.s3 && r.ready && !r.error && validSnapshotName(r.name))
+    .sort((a, b) => b.created.localeCompare(a.created) || a.name.localeCompare(b.name))
+    .filter((r) => (seen[r.name] ? false : (seen[r.name] = true)))
+    .slice(0, SNAPSHOT_RECORD_MAX)
+    .map((r) => ({
+      n: r.name, c: r.created, s: r.size, l: r.location
+    }));
+}
+
+/** The annotation value for a list as read at `at`; the content does not depend on the order of `rows` */
+export function snapshotRecordValue(rows: SnapshotRow[], release: string, at: string): string {
+  return JSON.stringify({
+    at, release, snapshots: recordRows(rows)
+  });
+}
+
+/** The copy kept on the Cluster object; null when there is none or it cannot be read */
+export function parseSnapshotRecord(cluster: any): SnapshotRecord | null {
+  const raw = cluster?.metadata?.annotations?.[SNAPSHOT_RECORD_ANNOTATION];
+
+  if (!raw) {
+    return null;
+  }
+  try {
+    const d = JSON.parse(raw);
+
+    if (!d || !Array.isArray(d.snapshots)) {
+      return null;
+    }
+
+    return {
+      at:      `${ d.at || '' }`,
+      release: `${ d.release || '' }`,
+      rows:    d.snapshots.filter((x: any) => validSnapshotName(`${ x?.n || '' }`)).map((x: any): SnapshotRow => ({
+        name: `${ x.n }`, node: '', location: `${ x.l || '' }`, s3: true, size: Number(x.s) || 0, created: `${ x.c || '' }`, ready: true, error: ''
+      })),
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Whether the copy has to be written again: the rows or the release differ from what is kept. The time alone
+ * is no reason (the page would write every minute). An empty list does not replace a kept one: right after a
+ * restore or a rollout RKE2 lists the bucket again and the list is empty for a moment.
+ */
+export function snapshotRecordStale(cluster: any, rows: SnapshotRow[], release: string): boolean {
+  const kept = parseSnapshotRecord(cluster);
+  const now = recordRows(rows);
+
+  if (!kept) {
+    return now.length > 0;
+  }
+  if (!now.length) {
+    return false;
+  }
+
+  return kept.release !== release || JSON.stringify(now.map((r) => [r.n, r.c])) !== JSON.stringify(kept.rows.map((r) => [r.name, r.created]));
+}
+
+export interface LostFacts {
+  api: 'served' | 'absent' | 'denied' | undefined;
+  canCreate: boolean | null | undefined;
+  restoreRunning: boolean;
+  health: ControlPlaneHealth | null;
+  /** Rancher reaches the cluster's API */
+  reachable: boolean;
+  /** The control plane object names an S3 target for snapshots */
+  s3Target: boolean;
+  /** The Cluster is being deleted */
+  deleting: boolean;
+}
+
+/**
+ * Why a rebuild of the control plane from the bucket is not offered, '' when it is. It is offered only when
+ * Cluster API reports NO control plane machine healthy on a cluster that was initialized, AND Rancher does not
+ * reach the API. `notLost` is the guard: one healthy control plane machine and the path does not exist.
+ */
+export type LostBlock = '' | 'unknown' | 'noController' | 'noRight' | 'restoreRunning' | 'notLost' | 'stillReachable' | 'noS3Target' | 'deleting';
+
+export function lostBlock(f: LostFacts): LostBlock {
+  if (!f.health || !f.health.lost) {
+    return 'notLost';
+  }
+  if (f.api === 'absent') {
+    return 'noController';
+  }
+  if (f.api === 'denied' || f.canCreate === false) {
+    return 'noRight';
+  }
+  if (f.api === undefined || f.canCreate === undefined || f.canCreate === null) {
+    return 'unknown';
+  }
+  if (f.deleting) {
+    return 'deleting';
+  }
+  if (f.restoreRunning) {
+    return 'restoreRunning';
+  }
+  if (f.reachable) {
+    return 'stillReachable';
+  }
+
+  return f.s3Target ? '' : 'noS3Target';
 }
