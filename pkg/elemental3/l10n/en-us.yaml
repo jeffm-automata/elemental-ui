@@ -287,7 +287,7 @@ elemental3:
     rebuildPhase:
       Validating: 'Checks: the API of the cluster does not answer, the control plane has an S3 target, and the bucket holds the snapshot. Nothing is changed yet.'
       Rebuilding: 'The control plane provider checks for 3 minutes that nothing answers, deletes the control plane machines from before, and creates one machine that restores the snapshot before RKE2 starts. The API is away.'
-      Verifying: 'The restored API answers. The RKE2 agent on the worker nodes is restarted (tried again until a worker starts the pod that does it), then the other control plane machines join.'
+      Verifying: 'The restored API answers. A worker that was kept still watches from a version of the cluster that is gone and sees no changes: the controller writes to the restored cluster until that worker starts a new pod (the revision is then past what it had seen), restarts the RKE2 agent there and the API server, and the other control plane machines join.'
     rebuildAskedAt: 'The control plane provider was asked to rebuild at {time}.'
     source:
       local: file on a control plane node
@@ -296,7 +296,7 @@ elemental3:
       requested: requested
       Validating: 'Checks: every control plane node is Ready and the snapshot can be read. Nothing is changed yet.'
       Arming: 'Every node is prepared and waits. Nothing is stopped yet.'
-      Restoring: 'RKE2 stops on the control plane nodes; one restores etcd, the others join it again. The API is away.'
+      Restoring: 'RKE2 stops on the control plane nodes; one restores etcd. The controller then writes to the restored cluster until its revision is past the one from before the restore, so that kubelets and pods that kept running list everything again instead of waiting; after that the other nodes join again. The API is away for the first part.'
       Verifying: 'etcd is restored. Waiting for every node; the RKE2 agent on the worker nodes is restarted.'
     server: Control plane node
     role: Part
@@ -356,7 +356,7 @@ elemental3:
       fromS3: 'Snapshot taken {created}; restored from the object in the S3 bucket ({location}).'
       lost: 'Everything written to the cluster after {created} is lost. Workloads, configuration and secrets that were created, changed or deleted since then return to what they were at that time.'
       apiAway: 'The API of the cluster is away for several minutes. Pods that run keep running, but nothing can be deployed or changed meanwhile, and Rancher shows the cluster as unavailable.'
-      restarts: 'RKE2 is stopped and started again on every control plane node, and the RKE2 agent is restarted on every worker node. No machine is replaced.'
+      restarts: 'RKE2 is stopped and started again on every control plane node, and the RKE2 agent is restarted on every worker node. No machine is replaced. So that pods which keep running see the restored state, the controller moves the revision of the restored cluster past the one from before (it writes small ConfigMaps in kube-system and removes them); the older the snapshot, the longer that takes.'
       measured: 'Measured in the lab on a cluster with 3 control plane nodes and 1 worker: 7 to 11 minutes from the request to the end, 2 to 3 of them without API (single samples).'
       ifItFails: 'A restore cannot be stopped from this page once the servers have been told to stop. If it fails after that, the control plane nodes start again with the data they had; in the worst case that takes about 26 minutes without API.'
       type: 'To confirm, type the name of the cluster ({cluster}):'
@@ -389,7 +389,7 @@ elemental3:
         lostTyped: 'Everything written to the cluster after that snapshot was taken is lost.'
         deleted: '{total, plural, =0 {No control plane Machine object is left to delete.} =1 {The 1 control plane machine Cluster API still lists is deleted with its disk, and with it any snapshot file on that node.} other {The # control plane machines Cluster API still lists are deleted with their disks, and with them any snapshot file on those nodes.}}'
         rebuilt: 'One new control plane machine is created and restores the snapshot before RKE2 starts; then the other control plane machines are created and join it. They are new machines with new node names. The name of the cluster, its address and its Rancher cluster stay.'
-        workers: 'Worker machines are not replaced, and pods on them keep running. A worker that was kept does not see new pods until its RKE2 agent is restarted, which the controller does as soon as the worker starts a pod again. How long that takes grows with the age of the snapshot at the time of the loss. If no pod starts within 30 minutes the request ends as Failed although the control plane is rebuilt: then restart rke2-agent on the worker, or replace the worker machine.'
+        workers: 'Worker machines are not replaced, and pods on them keep running. A worker that was kept watches from a version of the cluster that is gone and would see no changes until the restored cluster has caught up, which takes as long as the snapshot was old. The controller does not wait for that: it writes to the restored cluster until the worker starts a new pod, restarts the RKE2 agent there, and restarts the API servers so that the pods on the worker list everything again. The older the snapshot, the more it has to write. If no pod starts within 30 minutes the request ends as Failed although the control plane is rebuilt: then restart rke2-agent on the worker, or replace the worker machine.'
         releaseBehind: 'When the list was copied the cluster ran release {ran}, applied by an upgrade in place, but it was created with {created}, and new machines start from the node image of {created}. A rebuild of a cluster that was upgraded in place had not been tested when this was written; the upgrade plans left in the cluster may upgrade the new machines again, which needs the registry of the release.'
         releaseBehindUnknown: 'When the list was copied the cluster ran release {ran}, applied by an upgrade in place. New machines start from the node image the cluster was created with, which is older. A rebuild of a cluster that was upgraded in place had not been tested when this was written; the upgrade plans left in the cluster may upgrade the new machines again, which needs the registry of the release.'
         measured: 'Measured in the lab on a cluster with 3 control plane machines and 1 worker (two samples, on different builds): the API answered again 9 and 15 minutes after the request, and the request ended after 20 to 25 minutes.'
