@@ -579,9 +579,12 @@ export default {
       return ran && created && ran !== created ? { ran, created } : null;
     },
 
-    /** The release cannot be read: it is recorded in the cluster itself, and Rancher does not reach a cluster it had imported */
+    /**
+     * The release cannot be read: it is recorded in the cluster itself, this page has not read the cluster since it
+     * was opened, and a restore runs or Rancher does not reach a cluster it had imported
+     */
     releaseUnreadable() {
-      return !this.release && !!this.rancherCluster && !this.rancherReady && (!!this.activeRestore || this.controlPlaneHealth?.initialized === true);
+      return !this.release && !this.lastWorkloadRead && !!this.rancherCluster && (!!this.activeRestore || (!this.rancherReady && this.controlPlaneHealth?.initialized === true));
     },
 
     /** Everything the page looks at before it offers a restore (lib/restore.ts, restoreBlock) */
