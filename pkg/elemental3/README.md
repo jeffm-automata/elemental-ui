@@ -210,10 +210,11 @@ create one machine that restores the snapshot from the bucket before RKE2 starts
   the cluster has to be typed.
 - **Workers that are kept** (0.7.6, with the restore controller of RESTOREFIX) watch from a version of the cluster
   that is gone and would see no changes until the restored cluster has caught up. The controller writes to the
-  restored cluster until a kept worker starts a new pod, restarts the RKE2 agent there with a Job, and restarts the
-  API servers so that every client from before lists again. After a restore in place it does the same with the
-  revision the cluster had when it stopped. After 30 minutes without a started pod the request ends as Failed with
-  the control plane rebuilt. The confirmation and the progress texts say so; the page itself does nothing new.
+  restored cluster until its revision is past the one it last read from the cluster before the loss, restarts the
+  API servers so that every client from before lists again, and restarts the RKE2 agent on the worker with a Job.
+  After a restore in place it does the same with the revision the cluster had when it stopped. The writes are
+  limited to 2 hours (lab: 85 to 99 writes a second). The confirmation and the progress texts say so; the page
+  itself does nothing new.
 - **Progress and end** as for a restore in place: phases `Validating`, `Rebuilding`, `Verifying`, the controller's
   message with the provider's phase, and for a failure whether nothing was changed (failed in the checks, or refused
   by the provider), the control plane was not rebuilt (it may have no machine left), or it was rebuilt but not every
