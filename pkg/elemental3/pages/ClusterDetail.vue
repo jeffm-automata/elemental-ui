@@ -2249,6 +2249,9 @@ export default {
           <template v-else-if="upgradeRunning && waitingFor.key === 'rancher'">
             <b>{{ t('elemental3.progress.duringUpgrade') }}</b>
           </template>
+          <template v-else-if="waitingFor.key === 'rancher' && waitingFor.code === 'rancherLost'">
+            <b data-testid="elemental3-progress-rancher-away">{{ t('elemental3.progress.rancherAway') }}</b>
+          </template>
           <template v-else>
             <b>{{ t(`elemental3.progress.waitingFor.${ waitingFor.key }`) }}</b>
             <span v-if="waitingFor.message"> — {{ waitingFor.message }}</span>

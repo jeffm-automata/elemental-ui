@@ -105,6 +105,7 @@ elemental3:
     duringRestore: 'A restore from a snapshot is running (see the Snapshots tab). RKE2 is stopped and started on the control plane nodes; Rancher loses the cluster meanwhile and finds it again by itself.'
     duringRebuild: 'The control plane is being rebuilt from a snapshot (see the Snapshots tab). Its machines are deleted and created again; Rancher finds the cluster again by itself when the new control plane answers.'
     controlPlaneLost: 'No control plane machine of this cluster is healthy, and Rancher does not reach its API. Nothing is being provisioned. See the Snapshots tab.'
+    rancherAway: 'Rancher had imported this cluster and does not reach its API right now. Nothing is being provisioned.'
     note: 'This page only shows what the objects on the management cluster report (refreshed every 10 seconds). The work is done by Cluster API, the RKE2 and Harvester providers, and Rancher Turtles.'
     waitingFor:
       written: Waiting for the cluster object
