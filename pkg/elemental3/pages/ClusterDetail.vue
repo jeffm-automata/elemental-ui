@@ -569,14 +569,15 @@ export default {
     },
 
     /**
-     * The release the cluster ran when the copy was written, when it is not the one its machines are created
-     * from: a rebuilt control plane starts from the node image of the older release. '' otherwise.
+     * The release the Lifecycle Manager had applied when the copy was written, when it is not the one the
+     * machines are created from (not known for every cluster): the cluster was upgraded in place, and a rebuilt
+     * control plane starts from the node image it was created with. null otherwise.
      */
     lostReleaseBehind() {
       const ran = this.snapshotRecord?.release || '';
       const created = this.createdFrom?.version || '';
 
-      return ran && created && ran !== created ? { ran, created } : null;
+      return ran && ran !== created ? { ran, created } : null;
     },
 
     /**
@@ -1154,7 +1155,8 @@ export default {
       if (this.canRecord !== true || !this.snapshots || !this.rancherReady || !this.cluster || this.cluster.metadata?.deletionTimestamp || this.activeRestore || this.upgradeRunning || !this.schedule.s3Config) {
         return;
       }
-      const release = this.currentRelease?.version || '';
+      // Only a release the Lifecycle Manager applied: that is what tells an upgrade in place from the release of the node image
+      const release = appliedVersion(this.release) || '';
 
       if (!snapshotRecordStale(this.cluster, this.snapshotList, release)) {
         return;
@@ -3223,7 +3225,7 @@ export default {
                     v-if="lostReleaseBehind"
                     data-testid="elemental3-lost-release-behind"
                   >
-                    <b>{{ t('elemental3.restore.lost.confirm.releaseBehind', lostReleaseBehind) }}</b>
+                    <b>{{ t(lostReleaseBehind.created ? 'elemental3.restore.lost.confirm.releaseBehind' : 'elemental3.restore.lost.confirm.releaseBehindUnknown', lostReleaseBehind) }}</b>
                   </li>
                   <li>{{ t('elemental3.restore.lost.confirm.measured') }}</li>
                   <li>{{ t('elemental3.restore.lost.confirm.ifItFails') }}</li>

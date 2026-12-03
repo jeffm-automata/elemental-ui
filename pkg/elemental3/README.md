@@ -200,6 +200,9 @@ create one machine that restores the snapshot from the bucket before RKE2 starts
   hand; the controller checks from the management cluster that the bucket holds it before anything is changed.
   A list published by the restore controller from the bucket itself would have none of these limits; it needs a
   change of the controller and is not built.
+- **What the guard cannot tell.** Machines that are only restarting or cut off from the management cluster for
+  longer than the provider's check (an upgrade of a single control plane node, a network fault) look the same from
+  the management cluster. The confirmation says so; with the statement the provider deletes them.
 - **Confirmation**: the statement that the control plane is lost, what is lost (everything after the snapshot; the
   machines Cluster API still lists, with their disks), what is rebuilt (new machines and node names; same cluster
   name, address and Rancher cluster; workers kept), lab timings as single samples, what a failure costs, and, for a

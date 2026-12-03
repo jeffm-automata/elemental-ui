@@ -440,7 +440,7 @@ export const SNAPSHOT_RECORD_MAX = 30;
 export interface SnapshotRecord {
   /** When the page read the list it copied */
   at: string;
-  /** Release the cluster ran then, as the Lifecycle Manager reported it; '' when not known */
+  /** Release the Lifecycle Manager had applied then (an upgrade in place); '' when it had applied none */
   release: string;
   rows: SnapshotRow[];
 }
