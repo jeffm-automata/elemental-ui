@@ -454,6 +454,15 @@ elemental3:
     replaceConfirm: 'Delete this machine and its disk? Cluster API drains the node and creates a new machine in its place.'
     cannotReplace: 'Your account may not delete machines.'
     replaceFailed: 'Replacing machine {name} failed: {error}'
+    cpReplace:
+      confirm: 'Delete this control plane machine and its disk? Its etcd member is removed first and a new machine is created in its place. Until the new machine has joined, etcd runs on the {others} other machines and must not lose one of them.'
+      blocked:
+        tooFew: 'A control plane with {count, plural, =1 {1 machine} other {# machines}} cannot lose one: replacing it would take the cluster''s API away. Scale the control plane to 3 first.'
+        othersNotHealthy: 'Not now: etcd would lose its quorum. Not healthy among the other control plane machines: {machines}'
+        rolloutRunning: 'Not now: the control plane is being changed ({have} machines, {want} wanted). Wait until it has settled.'
+        deleting: 'This machine is already being deleted.'
+        notFound: 'This machine no longer exists.'
+        upgradeRunning: 'Not during an upgrade.'
   conditions:
     title: Conditions
     object: Object
@@ -547,6 +556,7 @@ elemental3:
       OSUpgraded: Operating system
       KubernetesUpgraded: Kubernetes (RKE2)
       HelmChartsUpgraded: Applications
+      PreflightPassed: Checks before the upgrade
     rollbackNote: 'Going back to an earlier release is not offered: the Lifecycle Manager refuses a lower version. A failed OS update is rolled back on the node by its snapshot; the Release API does not report snapshots, so this page cannot show them.'
     unverifiedImage: 'Nothing says which Elemental release or Kubernetes version this image contains (it has no release annotations and was not delivered by the image build operator). It may not be an Elemental 3 node image at all. If the version entered here is not the one in the image, the cluster will not come up or will report a wrong version.'
   readiness:
@@ -617,6 +627,29 @@ elemental3:
       UpgradePath: 'Upgrade path:'
       RegistryReachable: 'Registry:'
       NodeDiskSpace: 'Disk space on the nodes:'
+  rollout:
+    show: 'Upgrade options'
+    hide: 'Hide upgrade options'
+    summary: '{workers, plural, =1 {1 worker} other {# workers}} and {controlPlanes, plural, =1 {1 control plane node} other {# control plane nodes}} at a time, drain {drain, select, on {on, {minutes} min} other {off}}'
+    workerConcurrency: 'Worker nodes at the same time'
+    controlPlaneConcurrency: 'Control plane nodes at the same time'
+    drain: 'Drain each node before it is upgraded'
+    drainTimeout: 'Drain timeout (minutes)'
+    drainTimeoutMinutes: 'Drain timeout (minutes)'
+    note: 'These options belong to the Release that "Upgrade" writes. A node that is not drained is cordoned only: its pods are stopped by the reboot. With one node in a role the Lifecycle Manager does not drain that role (there is nowhere to move its pods). Control plane concurrency and the drain timeout need Lifecycle Manager 0.3.1-e3p.9 or later in the target release.'
+    problem:
+      notANumber: '{field}: a whole number, 1 or more'
+      quorum: '{field}: with {count} control plane nodes at most {max} can be away at once, or etcd loses its quorum'
+      moreThanWorkers: '{field}: the cluster has only {count, plural, =1 {1 worker node} other {# worker nodes}}'
+      range: '{field}: {min} to {max} minutes'
+  failure:
+    failed: 'The upgrade failed in: {phases}.{hasNodes, select, yes { Upgrade job failed on: {nodes}.} other {}}'
+    retrying: 'A node upgrade failed and the Lifecycle Manager is trying again by itself ({phases}).{hasNodes, select, yes { Node: {nodes}.} other {}} Nothing needs to be done.'
+    gaveUp: 'The Lifecycle Manager gave up after three retries ({phases}).{hasNodes, select, yes { Node: {nodes}.} other {}} The other nodes keep running the release they have.'
+    note: 'A node whose operating system upgrade is interrupted boots the snapshot it ran before, and the Lifecycle Manager retries a failed node three times by itself. A node it gave up on stays cordoned until its upgrade succeeds. "Retry" starts the three retries again; it changes no version.'
+    retry: 'Retry'
+    retryRequested: 'Retry asked for at {time}'
+    retryFailed: 'The retry could not be asked for: {error}'
 cluster:
   provider:
     elemental3-harvester: Elemental 3 on Harvester

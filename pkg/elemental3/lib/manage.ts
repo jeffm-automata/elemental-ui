@@ -13,6 +13,69 @@ export {
   MHC_API, DEFAULT_UNHEALTHY_MINUTES, NODE_STARTUP_SECONDS, healthCheck, healthCheckName
 } from './objects';
 
+// ---- Replace a control plane machine by hand (J-MANAGE-02: "control-plane node replacement keeps etcd quorum") ----
+
+export interface ReplaceGuard {
+  allowed: boolean;
+  /** Why not: a key under elemental3.machines.cpReplace.blocked; '' when allowed */
+  reason: '' | 'tooFew' | 'othersNotHealthy' | 'rolloutRunning' | 'deleting' | 'notFound';
+  params: Record<string, any>;
+}
+
+const CP_LABEL = 'cluster.x-k8s.io/control-plane';
+
+function machineHealthy(m: any): boolean {
+  const nodeHealthy = (m?.status?.conditions || []).concat(m?.status?.v1beta2?.conditions || []).find((c: any) => c.type === 'NodeHealthy');
+
+  return m?.status?.phase === 'Running' && !m?.metadata?.deletionTimestamp && (!nodeHealthy || nodeHealthy.status === 'True');
+}
+
+/**
+ * May this control plane machine be replaced now? Replacing it is one DELETE of the Machine: the RKE2 control
+ * plane provider moves etcd leadership away, removes the machine's etcd member before the VM goes, and creates
+ * a new machine because the RKE2ControlPlane still wants the same count. While the machine is gone etcd has
+ * one member less, so the replace is offered only when losing one more member would still not be the end:
+ *  - the control plane has three machines or more (with one or two, the delete takes the API away);
+ *  - every OTHER control plane machine is Running with a healthy node, and none is being deleted;
+ *  - the control plane is not in a rollout (wanted, existing, ready and up-to-date counts are equal).
+ * The machine itself may be unhealthy: that is the case a replace is for.
+ */
+export function controlPlaneReplaceGuard(machines: any[] | null | undefined, controlPlane: any, name: string): ReplaceGuard {
+  const cps = (machines || []).filter((m) => CP_LABEL in (m?.metadata?.labels || {}));
+  const mine = cps.find((m) => m?.metadata?.name === name);
+  const no = (reason: ReplaceGuard['reason'], params: Record<string, any> = {}): ReplaceGuard => ({
+    allowed: false, reason, params
+  });
+
+  if (!mine) {
+    return no('notFound');
+  }
+  if (mine.metadata?.deletionTimestamp) {
+    return no('deleting');
+  }
+  if (cps.length < 3) {
+    return no('tooFew', { count: cps.length });
+  }
+  const others = cps.filter((m) => m !== mine);
+  const bad = others.filter((m) => !machineHealthy(m)).map((m) => m.metadata?.name || '');
+
+  if (bad.length) {
+    return no('othersNotHealthy', { machines: bad.join(', ') });
+  }
+  const want = Number(controlPlane?.spec?.replicas ?? cps.length);
+  const st = controlPlane?.status || {};
+  const upToDate = st.upToDateReplicas ?? st.updatedReplicas;
+
+  // The machine to replace may be the one that is not ready: the others must make up the rest.
+  if (cps.length !== want || Number(st.replicas ?? want) !== want || (upToDate !== undefined && Number(upToDate) !== want)) {
+    return no('rolloutRunning', { want, have: cps.length });
+  }
+
+  return {
+    allowed: true, reason: '', params: { others: others.length }
+  };
+}
+
 // ---- Automatic replacement of a failed worker (J-MANAGE-02, the automatic half) ----
 
 export const MAX_UNHEALTHY_MINUTES = 24 * 60;

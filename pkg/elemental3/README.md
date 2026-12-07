@@ -239,3 +239,21 @@ create one machine that restores the snapshot from the bucket before RKE2 starts
   job is running on. The page computes no number of its own: it shows what the API states
   (`data-testid="elemental3-upgrade-percent"`, attributes `data-percent`, `data-nodes-upgraded`, `data-nodes-total`,
   `data-phase`). With an older Lifecycle Manager neither block is shown.
+
+## Rollout options, a failed upgrade, replacing a control plane machine (0.7.8)
+
+- **Upgrade options** (under the release picker): worker nodes at the same time, control plane nodes at the same
+  time, drain on or off, drain timeout. They are written into the `Release` (`workerConcurrency`,
+  `controlPlaneConcurrency`, `disableDrain`, `drainTimeout`), only where they differ from the defaults, so a
+  `Release` with untouched options is the two-field object it always was. The page refuses what the Lifecycle
+  Manager refuses (a control plane concurrency that costs etcd its quorum, a timeout outside 1 to 360 minutes)
+  before anything is sent, and the server-side dry run is repeated when an option changes. Control plane
+  concurrency and the drain timeout need Lifecycle Manager 0.3.1-e3p.9 in the target release.
+- **A failed upgrade** is shown with the phase, the nodes (`status.progress.failedNodes`) and the Lifecycle
+  Manager's reason, and with what happens next: it retries a failed node three times by itself ("nothing needs
+  to be done"), and when it gave up the page offers **Retry**, which writes the annotation
+  `lifecycle.suse.com/retry-requested` on the `Release` and nothing else.
+- **Replace for a control plane machine**: the same one action as for a worker (confirm, then one DELETE of the
+  Machine), offered only while etcd would keep its quorum: three or more control plane machines, every other
+  one Running with a healthy node, no rollout of the control plane, no upgrade or restore running. Otherwise the
+  button is disabled and its title says why.

@@ -1,4 +1,5 @@
 import {
+  controlPlaneReplaceGuard,
   DEFAULT_SNAPSHOT_CRON, ROTATED_ANNOTATION, oldestCertificates, SNAPSHOT_IMAGE, invalidS3, s3Secret, sameS3, healthCheck, healthCheckFor, healthCheckName, healthCheckSummary, lastRotation, parseLabels,
   poolBootstrapPatch, poolLabels, relabelledBootstrapTemplate, rotatePatches, rotationProgress, rotationStamp, sameLabels, schedulePatch,
   sizeText, snapshotJob, snapshotJobState, snapshotRows, snapshotSchedule, validCron, validMinutes, validRetention,
@@ -447,5 +448,61 @@ describe('deleting a snapshot taken on request', () => {
       job('on-demand-a', '2026-12-01T10:02:00Z', { succeeded: 1 }),
     ])).toStrictEqual({ 'on-demand-a': 'done', 'on-demand-b': 'running' });
     expect(snapshotDeletes(null)).toStrictEqual({});
+  });
+});
+
+// 0.7.8 (C3): replace a control plane machine by hand only while etcd keeps its quorum (J-MANAGE-02).
+describe('controlPlaneReplaceGuard', () => {
+  const cp = (name: string, extra: any = {}) => ({
+    metadata: {
+      name, labels: { 'cluster.x-k8s.io/control-plane': '' }, ...(extra.deleting ? { deletionTimestamp: '2026-12-07T05:00:00Z' } : {})
+    },
+    status: { phase: extra.phase || 'Running', conditions: [{ type: 'NodeHealthy', status: extra.unhealthy ? 'False' : 'True' }] },
+  });
+  const worker = { metadata: { name: 'w1', labels: { 'cluster.x-k8s.io/deployment-name': 'md-0' } }, status: { phase: 'Running' } };
+  const rcp = (replicas = 3, ready = 3) => ({
+    spec:   { replicas },
+    status: {
+      replicas, readyReplicas: ready, upToDateReplicas: replicas
+    }
+  });
+
+  it('allows the replace of one of three healthy control plane machines', () => {
+    expect(controlPlaneReplaceGuard([cp('a'), cp('b'), cp('c'), worker], rcp(), 'a')).toStrictEqual({
+      allowed: true, reason: '', params: { others: 2 }
+    });
+  });
+
+  it('allows the replace of the machine that is itself unhealthy: that is what a replace is for', () => {
+    expect(controlPlaneReplaceGuard([cp('a', { unhealthy: true }), cp('b'), cp('c')], rcp(3, 2), 'a').allowed).toBe(true);
+    expect(controlPlaneReplaceGuard([cp('a', { phase: 'Failed' }), cp('b'), cp('c')], rcp(3, 2), 'a').allowed).toBe(true);
+  });
+
+  it('refuses while another control plane machine is not healthy or is being deleted: etcd would lose its quorum', () => {
+    expect(controlPlaneReplaceGuard([cp('a'), cp('b', { unhealthy: true }), cp('c')], rcp(3, 2), 'a')).toMatchObject({
+      allowed: false, reason: 'othersNotHealthy', params: { machines: 'b' }
+    });
+    expect(controlPlaneReplaceGuard([cp('a'), cp('b', { phase: 'Provisioning' }), cp('c')], rcp(), 'a').reason).toBe('othersNotHealthy');
+    expect(controlPlaneReplaceGuard([cp('a'), cp('b', { deleting: true }), cp('c')], rcp(), 'a').reason).toBe('othersNotHealthy');
+  });
+
+  it('refuses with one or two control plane machines: the delete would take the API away', () => {
+    expect(controlPlaneReplaceGuard([cp('a'), worker], rcp(1, 1), 'a')).toMatchObject({
+      allowed: false, reason: 'tooFew', params: { count: 1 }
+    });
+    expect(controlPlaneReplaceGuard([cp('a'), cp('b')], rcp(2, 2), 'a').reason).toBe('tooFew');
+  });
+
+  it('refuses while the control plane is being scaled or rolled, for a machine that is going, and for one that is gone', () => {
+    expect(controlPlaneReplaceGuard([cp('a'), cp('b'), cp('c')], rcp(5, 3), 'a').reason).toBe('rolloutRunning');
+    expect(controlPlaneReplaceGuard([cp('a'), cp('b'), cp('c')], {
+      spec:   { replicas: 3 },
+      status: {
+        replicas: 3, readyReplicas: 3, upToDateReplicas: 2
+      }
+    }, 'a').reason).toBe('rolloutRunning');
+    expect(controlPlaneReplaceGuard([cp('a', { deleting: true }), cp('b'), cp('c')], rcp(), 'a').reason).toBe('deleting');
+    expect(controlPlaneReplaceGuard([cp('a'), cp('b'), cp('c')], rcp(), 'w1').reason).toBe('notFound');
+    expect(controlPlaneReplaceGuard(null, rcp(), 'a').reason).toBe('notFound');
   });
 });

@@ -390,8 +390,119 @@ export function repositoryName(registry: string): string {
   return (registry || '').split('/').pop() || '';
 }
 
-/** The Release object the UI writes. `existing` is the cluster's Release when there is one (only one may exist). */
-export function buildRelease(clusterName: string, target: ReleaseRef, existing?: any): any {
+/**
+ * How the nodes are taken out of service for an upgrade (J-UPGRADE-04): the four controls the Release has.
+ * Worker concurrency and drain on or off are in every carried Lifecycle Manager; control plane concurrency
+ * and the drain timeout since 0.3.1-e3p.9.
+ */
+export interface Rollout {
+  /** Worker nodes upgraded at the same time */
+  workerConcurrency: number;
+  /** Control plane nodes upgraded at the same time */
+  controlPlaneConcurrency: number;
+  /** Nodes are drained before their upgrade (the Lifecycle Manager still skips the drain of a role with one node) */
+  drain: boolean;
+  /** Minutes a node is given to evict its workloads */
+  drainTimeoutMinutes: number;
+}
+
+export const DEFAULT_ROLLOUT: Rollout = {
+  workerConcurrency: 1, controlPlaneConcurrency: 1, drain: true, drainTimeoutMinutes: 15
+};
+
+/** Limits of the drain timeout the Lifecycle Manager's webhook accepts: one minute to six hours. */
+export const DRAIN_TIMEOUT_MINUTES = { min: 1, max: 360 };
+
+/** How many of `controlPlaneNodes` can be away at once without etcd losing its quorum; never less than one. */
+export function maxControlPlaneConcurrency(controlPlaneNodes: number): number {
+  return Math.max(Math.floor((controlPlaneNodes - 1) / 2), 1);
+}
+
+export interface RolloutProblem {
+  field: keyof Rollout;
+  code: 'notANumber' | 'quorum' | 'moreThanWorkers' | 'range';
+  params: Record<string, any>;
+}
+
+/**
+ * What is wrong with the rollout options before anything is sent. The webhook refuses the same values (the
+ * quorum rule and the timeout range); more workers at once than the cluster has is accepted there and is
+ * pointless, so it is said here. Node counts of 0 mean "not known" and skip the rules that need them.
+ */
+export function rolloutProblems(r: Rollout, controlPlaneNodes: number, workerNodes: number): RolloutProblem[] {
+  const out: RolloutProblem[] = [];
+  const whole = (n: any) => Number.isInteger(Number(n)) && Number(n) >= 1 && `${ n }`.trim() !== '';
+
+  if (!whole(r.workerConcurrency)) {
+    out.push({
+      field: 'workerConcurrency', code: 'notANumber', params: {}
+    });
+  } else if (workerNodes > 0 && Number(r.workerConcurrency) > workerNodes) {
+    out.push({
+      field: 'workerConcurrency', code: 'moreThanWorkers', params: { count: workerNodes }
+    });
+  }
+  if (!whole(r.controlPlaneConcurrency)) {
+    out.push({
+      field: 'controlPlaneConcurrency', code: 'notANumber', params: {}
+    });
+  } else if (controlPlaneNodes > 0 && Number(r.controlPlaneConcurrency) > maxControlPlaneConcurrency(controlPlaneNodes)) {
+    out.push({
+      field: 'controlPlaneConcurrency', code: 'quorum', params: { count: controlPlaneNodes, max: maxControlPlaneConcurrency(controlPlaneNodes) }
+    });
+  }
+  if (!whole(r.drainTimeoutMinutes) || Number(r.drainTimeoutMinutes) < DRAIN_TIMEOUT_MINUTES.min || Number(r.drainTimeoutMinutes) > DRAIN_TIMEOUT_MINUTES.max) {
+    out.push({
+      field: 'drainTimeoutMinutes', code: 'range', params: { ...DRAIN_TIMEOUT_MINUTES }
+    });
+  }
+
+  return out;
+}
+
+/** The rollout options a Release carries; defaults for what it does not state. */
+export function rolloutOf(release: any): Rollout {
+  const spec = release?.spec || {};
+  const minutes = /^(\d+)m$/.exec(`${ spec.drainTimeout || '' }`) || /^(\d+)m0s$/.exec(`${ spec.drainTimeout || '' }`);
+
+  return {
+    workerConcurrency:       Number(spec.workerConcurrency) >= 1 ? Number(spec.workerConcurrency) : DEFAULT_ROLLOUT.workerConcurrency,
+    controlPlaneConcurrency: Number(spec.controlPlaneConcurrency) >= 1 ? Number(spec.controlPlaneConcurrency) : DEFAULT_ROLLOUT.controlPlaneConcurrency,
+    drain:                   spec.disableDrain !== true,
+    drainTimeoutMinutes:     minutes ? Number(minutes[1]) : DEFAULT_ROLLOUT.drainTimeoutMinutes,
+  };
+}
+
+/**
+ * The spec fields for the rollout options. Only what differs from the defaults is written, so that a Release for
+ * a Lifecycle Manager that does not know control plane concurrency or the drain timeout (before 0.3.1-e3p.9)
+ * stays one it accepts as long as these two are left alone. A field the existing Release carries and the user
+ * set back to its default is written as null (a merge patch removes it); a new Release simply leaves it out.
+ */
+export function rolloutSpec(r: Rollout, existing?: any): Record<string, any> {
+  const had = existing?.spec || {};
+  const out: Record<string, any> = {};
+  const put = (key: string, value: any, isDefault: boolean) => {
+    if (!isDefault) {
+      out[key] = value;
+    } else if (existing && had[key] !== undefined && had[key] !== null) {
+      out[key] = null;
+    }
+  };
+
+  put('workerConcurrency', Number(r.workerConcurrency), Number(r.workerConcurrency) === DEFAULT_ROLLOUT.workerConcurrency);
+  put('controlPlaneConcurrency', Number(r.controlPlaneConcurrency), Number(r.controlPlaneConcurrency) === DEFAULT_ROLLOUT.controlPlaneConcurrency);
+  put('disableDrain', true, r.drain);
+  put('drainTimeout', `${ Number(r.drainTimeoutMinutes) }m`, Number(r.drainTimeoutMinutes) === DEFAULT_ROLLOUT.drainTimeoutMinutes);
+
+  return out;
+}
+
+/**
+ * The Release object the UI writes. `existing` is the cluster's Release when there is one (only one may exist).
+ * `rollout` adds the rollout options (rolloutSpec); without it the object has the two fields it always had.
+ */
+export function buildRelease(clusterName: string, target: ReleaseRef, existing?: any, rollout?: Rollout): any {
   return {
     apiVersion: `${ RELEASE_API.group }/${ RELEASE_API.version }`,
     kind:       RELEASE_API.kind,
@@ -399,8 +510,72 @@ export function buildRelease(clusterName: string, target: ReleaseRef, existing?:
       name:      existing?.metadata?.name || `${ clusterName }-release`,
       namespace: existing?.metadata?.namespace || RELEASE_NAMESPACE,
     },
-    spec: { version: target.version, registry: target.registry },
+    spec: {
+      version: target.version, registry: target.registry, ...(rollout ? rolloutSpec(rollout, existing) : {})
+    },
   };
+}
+
+/** Annotation that asks the Lifecycle Manager (0.3.1-e3p.9 and later) to retry node upgrades it gave up */
+export const RETRY_ANNOTATION = 'lifecycle.suse.com/retry-requested';
+
+export interface UpgradeFailure {
+  /** The upgrade is in a failed state */
+  failed: boolean;
+  /** Condition types with the reason Failed, in the order the phases run (PreflightPassed first) */
+  phases: string[];
+  /** The Lifecycle Manager's message of the first failed phase */
+  message: string;
+  /** Nodes on which an upgrade job failed (status.progress.failedNodes; empty with an older Lifecycle Manager) */
+  nodes: string[];
+  /** The Lifecycle Manager retries by itself: the message says a retry is in progress or follows */
+  retrying: boolean;
+  /** It gave up after its retries: nothing more happens until somebody asks for a retry */
+  gaveUp: boolean;
+  /** A retry was asked for (value of the annotation), '' when not */
+  retryRequested: string;
+}
+
+/**
+ * What the page says about a failed upgrade (J-UPGRADE-06): which phase, on which nodes, why, and whether the
+ * Lifecycle Manager is still trying. It retries a failed node upgrade three times by itself; "Giving up" in
+ * the message is its signal that it stopped, and only then is a retry the user's to ask for.
+ */
+export function upgradeFailure(release: any): UpgradeFailure {
+  const none: UpgradeFailure = {
+    failed: false, phases: [], message: '', nodes: [], retrying: false, gaveUp: false, retryRequested: ''
+  };
+
+  if (!release || !isObserved(release)) {
+    return none;
+  }
+  const types = ['PreflightPassed', ...UPGRADE_PHASES];
+  const all = types.map((t) => cond(release, t)).filter((c) => !!c && c.status !== 'True');
+  const failedConds = all.filter((c) => c.reason === 'Failed');
+  const messages = all.map((c) => `${ c.message || '' }`);
+  const retrying = messages.some((m) => /^Retry \d+ of \d+ in progress|Retry \d+ of \d+ follows|^Retries started again/.test(m) || / Retry \d+ of \d+ follows/.test(m));
+  const gaveUp = messages.some((m) => m.includes('Giving up'));
+
+  if (!failedConds.length && !retrying) {
+    return none;
+  }
+  const first = failedConds[0] || all.find((c) => /Retry \d+ of \d+|Retries started again/.test(`${ c.message || '' }`));
+  const nodes = release?.status?.progress?.failedNodes;
+
+  return {
+    failed:         failedConds.length > 0,
+    phases:         (failedConds.length ? failedConds : [first]).map((c) => `${ c.type }`),
+    message:        `${ first?.message || '' }`,
+    nodes:          (Array.isArray(nodes) ? nodes : []).map((n: any) => `${ n }`).filter((n: string) => !!n),
+    retrying:       retrying && !gaveUp,
+    gaveUp,
+    retryRequested: `${ release?.metadata?.annotations?.[RETRY_ANNOTATION] || '' }`,
+  };
+}
+
+/** The merge patch that asks for the retry: one annotation with the time as its value. */
+export function retryPatch(now: Date = new Date()): any {
+  return { metadata: { annotations: { [RETRY_ANNOTATION]: now.toISOString().replace(/\.\d+Z$/, 'Z') } } };
 }
 
 export interface NodeFacts {

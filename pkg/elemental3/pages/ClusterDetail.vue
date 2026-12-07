@@ -13,7 +13,8 @@ import {
   clusterEvents, clusterState, conditionRows, currentPhase, isProvisioned, machineRows, poolRows, problems, progressPhases
 } from '../lib/status';
 import {
-  RELEASE_API, appliedVersion, buildRelease, clusterPreflight, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed, releaseProgress,
+  DEFAULT_ROLLOUT, RELEASE_API, appliedVersion, buildRelease, clusterPreflight, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed, releaseProgress,
+  retryPatch, rolloutOf, rolloutProblems, upgradeFailure,
   pickedText, runningByPool, upgradePhases, upgradeReadiness, upgradeState, SUC_CHART_SETTING, SUC_NAME, SUC_NAMESPACE
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
@@ -21,7 +22,7 @@ import {
   CATALOG_PATH, catalogLabel, componentText, currentLineage, knownReleases, notOfferedGroups, pickedRelease, withdrawnReason
 } from '../lib/catalog';
 import {
-  DEFAULT_UNHEALTHY_MINUTES, MHC_API, SNAPSHOT_FILES_PATH, SNAPSHOT_JOB_LABEL, SNAPSHOT_JOB_NAMESPACE,
+  DEFAULT_UNHEALTHY_MINUTES, MHC_API, SNAPSHOT_FILES_PATH, SNAPSHOT_JOB_LABEL, SNAPSHOT_JOB_NAMESPACE, controlPlaneReplaceGuard,
   healthCheck, healthCheckFor, healthCheckSummary, lastRotation, oldestCertificates, parseLabels, poolBootstrapPatch, poolLabels,
   relabelledBootstrapTemplate, rotatePatches, rotationProgress, rotationStamp, sameLabels, schedulePatch, sizeText,
   invalidS3, s3Secret, sameS3, snapshotJob, snapshotJobState, snapshotRows, snapshotSchedule, validCron, validMinutes, validRetention,
@@ -167,6 +168,10 @@ export default {
       // true / false: the workload cluster serves the Release API or answers 404; undefined: not known
       releaseApi:       undefined,
       targetKey:        '',
+      // How nodes are taken out of service for the upgrade (J-UPGRADE-04); filled from the cluster's Release when it has one
+      rollout:          { ...DEFAULT_ROLLOUT },
+      rolloutFrom:      '',
+      showRollout:      false,
       dryRunError:      undefined,
       dryRunFor:        '',
       busy:             '',
@@ -860,6 +865,19 @@ export default {
       return preflight(this.nodeList, this.release, this.target, this.dryRunFor === this.targetText ? this.dryRunError : undefined, this.currentRelease?.version, this.readiness ? this.readiness.state : 'unknown', entry);
     },
 
+    /** What is wrong with the rollout options as typed; empty when they can be sent */
+    rolloutIssues() {
+      const nodes = this.nodeList || [];
+      const cp = nodes.filter((n) => /control-plane|etcd/.test(n.roles)).length;
+
+      return rolloutProblems(this.rollout, cp, nodes.length - cp);
+    },
+
+    /** A failed upgrade: phase, nodes, reason, and whether the Lifecycle Manager still tries by itself */
+    failure() {
+      return upgradeFailure(this.release);
+    },
+
     /** The checks the Lifecycle Manager made in the cluster before the upgrade (Release status.preflight) */
     lcmPreflight() {
       return clusterPreflight(this.release);
@@ -871,7 +889,7 @@ export default {
     },
 
     canUpgrade() {
-      return !!this.target && !this.busy && !this.activeRestore && preflightPassed(this.preflightChecks);
+      return !!this.target && !this.busy && !this.activeRestore && !this.rolloutIssues.length && preflightPassed(this.preflightChecks);
     },
 
     /** True while a control is disabled for lack of a right: only then are the rights asked again */
@@ -890,6 +908,28 @@ export default {
       this.dryRunFor = '';
       if (this.target) {
         this.dryRunRelease();
+      }
+    },
+
+    // The options are part of the object the cluster is asked about: ask again when they change
+    rollout: {
+      deep: true,
+      handler() {
+        this.dryRunError = undefined;
+        this.dryRunFor = '';
+        if (this.target && !this.rolloutIssues.length) {
+          this.dryRunRelease();
+        }
+      },
+    },
+
+    // The options of the cluster's Release are the starting point, once per Release (not at every refresh)
+    release(neu) {
+      const key = neu ? `${ neu.metadata?.name }/${ neu.metadata?.generation }` : '';
+
+      if (neu && key !== this.rolloutFrom && !this.showRollout) {
+        this.rolloutFrom = key;
+        this.rollout = rolloutOf(neu);
       }
     },
 
@@ -1892,7 +1932,7 @@ export default {
     },
 
     writeRelease(dryRun) {
-      const obj = buildRelease(this.name, this.target, this.release);
+      const obj = buildRelease(this.name, this.target, this.release, this.rollout);
       const q = dryRun ? '?dryRun=All' : '';
 
       if (this.release) {
@@ -1940,6 +1980,32 @@ export default {
         this.actionError = this.t('elemental3.release.upgradeFailed', { error: errorText(e) }, true);
       }
       this.busy = '';
+    },
+
+    /**
+     * Retry after the Lifecycle Manager gave up (J-UPGRADE-06): one annotation on the Release. No version
+     * changes and no new upgrade starts; the Lifecycle Manager starts its three retries of the failed node again.
+     */
+    async retryUpgrade() {
+      if (this.busy || !this.release) {
+        return;
+      }
+      this.busy = 'retry';
+      this.actionError = '';
+      try {
+        const r = this.release;
+
+        this.release = await this.workload('patch', `${ this.releasePath(r) }/${ r.metadata.name }`, retryPatch(), 'application/merge-patch+json');
+        await this.loadWorkload();
+      } catch (e) {
+        this.actionError = this.t('elemental3.failure.retryFailed', { error: errorText(e) }, true);
+      }
+      this.busy = '';
+    },
+
+    /** Whether a control plane machine may be replaced now, and why not (lib/manage.ts, controlPlaneReplaceGuard) */
+    cpReplace(name) {
+      return controlPlaneReplaceGuard(this.machines, this.controlPlane, name);
     },
 
     async deleteCluster() {
@@ -2466,6 +2532,71 @@ export default {
         />
 
         <div
+          v-if="rancherReady && !releaseDenied && !upgradeRunning"
+          class="mb-10"
+          data-testid="elemental3-rollout"
+        >
+          <a
+            href="#"
+            data-testid="elemental3-rollout-toggle"
+            @click.prevent="showRollout = !showRollout"
+          >{{ t(showRollout ? 'elemental3.rollout.hide' : 'elemental3.rollout.show') }}</a>
+          <span class="text-muted e3-small ml-10">{{ t('elemental3.rollout.summary', { workers: rollout.workerConcurrency, controlPlanes: rollout.controlPlaneConcurrency, drain: rollout.drain ? 'on' : 'off', minutes: rollout.drainTimeoutMinutes }, true) }}</span>
+          <div
+            v-if="showRollout"
+            class="e3-rollout mt-5"
+          >
+            <label>{{ t('elemental3.rollout.workerConcurrency') }}
+              <input
+                v-model.number="rollout.workerConcurrency"
+                type="number"
+                min="1"
+                class="e3-number"
+                data-testid="elemental3-rollout-worker-concurrency"
+              >
+            </label>
+            <label>{{ t('elemental3.rollout.controlPlaneConcurrency') }}
+              <input
+                v-model.number="rollout.controlPlaneConcurrency"
+                type="number"
+                min="1"
+                class="e3-number"
+                data-testid="elemental3-rollout-control-plane-concurrency"
+              >
+            </label>
+            <label>
+              <input
+                v-model="rollout.drain"
+                type="checkbox"
+                data-testid="elemental3-rollout-drain"
+              >
+              {{ t('elemental3.rollout.drain') }}
+            </label>
+            <label>{{ t('elemental3.rollout.drainTimeout') }}
+              <input
+                v-model.number="rollout.drainTimeoutMinutes"
+                type="number"
+                min="1"
+                max="360"
+                class="e3-number"
+                :disabled="!rollout.drain"
+                data-testid="elemental3-rollout-drain-timeout"
+              >
+            </label>
+            <p class="text-muted e3-small mb-0">
+              {{ t('elemental3.rollout.note') }}
+            </p>
+          </div>
+          <Banner
+            v-for="p in rolloutIssues"
+            :key="p.field"
+            color="error"
+            :data-testid="`elemental3-rollout-problem-${ p.field }`"
+            :label="t(`elemental3.rollout.problem.${ p.code }`, { field: t(`elemental3.rollout.${ p.field }`), ...p.params }, true)"
+          />
+        </div>
+
+        <div
           v-if="readiness"
           class="e3-readiness mb-10"
           :class="`e3-readiness-${ readiness.state }`"
@@ -2572,6 +2703,42 @@ export default {
                 · {{ t('elemental3.release.currentNodes', { nodes: lcmProgress.currentNodes.join(', ') }) }}
               </template>
             </span>
+          </div>
+          <div
+            v-if="failure.failed || failure.retrying"
+            class="mb-10"
+            data-testid="elemental3-upgrade-failure"
+            :data-gave-up="`${ failure.gaveUp }`"
+            :data-retrying="`${ failure.retrying }`"
+          >
+            <Banner
+              :color="failure.gaveUp ? 'error' : 'warning'"
+              :label="t(failure.gaveUp ? 'elemental3.failure.gaveUp' : (failure.retrying ? 'elemental3.failure.retrying' : 'elemental3.failure.failed'), { phases: failure.phases.map((p) => t(`elemental3.release.phase.${ p }`, {}, true)).join(', '), nodes: failure.nodes.join(', '), hasNodes: failure.nodes.length ? 'yes' : 'no' }, true)"
+            />
+            <div
+              class="e3-small"
+              data-testid="elemental3-upgrade-failure-reason"
+            >
+              {{ failure.message }}
+            </div>
+            <p class="text-muted e3-small mt-5 mb-5">
+              {{ t('elemental3.failure.note') }}
+            </p>
+            <button
+              v-if="failure.gaveUp"
+              type="button"
+              class="btn btn-sm role-primary"
+              :disabled="!!busy"
+              data-testid="elemental3-upgrade-retry"
+              @click="retryUpgrade"
+            >
+              {{ t('elemental3.failure.retry') }}
+            </button>
+            <span
+              v-if="failure.retryRequested"
+              class="text-muted e3-small ml-10"
+              data-testid="elemental3-upgrade-retry-requested"
+            >{{ t('elemental3.failure.retryRequested', { time: short(failure.retryRequested) }) }}</span>
           </div>
           <div
             v-if="lcmPreflight.present"
@@ -2980,6 +3147,43 @@ export default {
                 <td>{{ m.node }}</td>
                 <td>{{ m.message }}</td>
                 <td class="e3-machine-actions">
+                  <template v-if="m.role === 'controlPlane'">
+                    <span
+                      v-if="confirmReplace === m.name"
+                      :data-testid="`elemental3-machine-replace-ask-${ m.name }`"
+                    >
+                      {{ t('elemental3.machines.cpReplace.confirm', { others: cpReplace(m.name).params.others }) }}
+                      <button
+                        type="button"
+                        class="btn btn-sm bg-error"
+                        :disabled="!cpReplace(m.name).allowed"
+                        :data-testid="`elemental3-machine-replace-confirm-${ m.name }`"
+                        @click="replaceMachine(m.name)"
+                      >
+                        {{ t('elemental3.machines.replace') }}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm role-secondary"
+                        @click="confirmReplace = ''"
+                      >
+                        {{ t('generic.cancel') }}
+                      </button>
+                    </span>
+                    <button
+                      v-else
+                      type="button"
+                      class="btn btn-sm role-secondary"
+                      :disabled="!can.replaceMachine || !!busy || upgradeRunning || !!activeRestore || !cpReplace(m.name).allowed"
+                      :title="!can.replaceMachine ? t('elemental3.machines.cannotReplace') : (cpReplace(m.name).allowed ? (upgradeRunning ? t('elemental3.machines.cpReplace.blocked.upgradeRunning') : '') : t(`elemental3.machines.cpReplace.blocked.${ cpReplace(m.name).reason }`, cpReplace(m.name).params, true))"
+                      :data-testid="`elemental3-machine-replace-${ m.name }`"
+                      data-replace="controlPlane"
+                      :data-blocked="cpReplace(m.name).reason"
+                      @click="confirmReplace = m.name"
+                    >
+                      {{ t('elemental3.machines.replace') }}
+                    </button>
+                  </template>
                   <template v-if="m.role === 'worker'">
                     <span
                       v-if="confirmReplace === m.name"
@@ -4073,6 +4277,22 @@ export default {
       text-align: center;
     }
   }
+  .e3-rollout {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 20px;
+
+    .e3-number {
+      width: 70px;
+      margin-left: 5px;
+    }
+
+    p {
+      flex-basis: 100%;
+    }
+  }
+
   .e3-upgrade-percent {
     display: flex;
     align-items: center;

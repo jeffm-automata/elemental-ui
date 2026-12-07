@@ -1,5 +1,5 @@
 import {
-  appliedVersion, buildRelease, clusterPreflight, compareVersions, nodeFacts, releaseProgress, offeredReleases, parseManifestRef, parseVersion, pickedText, preflight, preflightPassed, planPendingNodes, runningByPool, runningKubernetes, selects,
+  DEFAULT_ROLLOUT, RETRY_ANNOTATION, appliedVersion, buildRelease, clusterPreflight, compareVersions, maxControlPlaneConcurrency, nodeFacts, releaseProgress, retryPatch, rolloutOf, rolloutProblems, rolloutSpec, upgradeFailure, offeredReleases, parseManifestRef, parseVersion, pickedText, preflight, preflightPassed, planPendingNodes, runningByPool, runningKubernetes, selects,
   upgradePhases, upgradeReadiness, upgradeState
 } from '../release';
 import webhookOrder from './webhook-order.json';
@@ -728,5 +728,147 @@ describe('releaseProgress: the progress value the Lifecycle Manager states', () 
 
     expect(p.percent).toBe(100);
     expect(p.nodesUpgraded).toBe(0);
+  });
+});
+
+// 0.7.8 (C3): rollout options, a failed upgrade and its retry.
+describe('rollout options (J-UPGRADE-04)', () => {
+  const target = { registry: '192.0.2.5:5000/e3p/rke2-manifest', version: '1.37.2-32.1-e3p.3' };
+
+  it('writes nothing but version and registry while every option is at its default', () => {
+    expect(buildRelease('c1', target, undefined, { ...DEFAULT_ROLLOUT }).spec).toStrictEqual({ version: target.version, registry: target.registry });
+    expect(buildRelease('c1', target).spec).toStrictEqual({ version: target.version, registry: target.registry });
+  });
+
+  it('writes the four controls when they differ from the defaults', () => {
+    expect(buildRelease('c1', target, undefined, {
+      workerConcurrency: 2, controlPlaneConcurrency: 2, drain: false, drainTimeoutMinutes: 10
+    }).spec).toStrictEqual({
+      version: target.version, registry: target.registry, workerConcurrency: 2, controlPlaneConcurrency: 2, disableDrain: true, drainTimeout: '10m'
+    });
+  });
+
+  it('removes with null what the existing Release carries and the user set back, and only that', () => {
+    const existing = {
+      metadata: { name: 'r', namespace: 'elemental-system' },
+      spec:     {
+        version: '1.37.2-31.2-e3p.3', registry: target.registry, workerConcurrency: 2, disableDrain: true, drainTimeout: '10m0s'
+      }
+    };
+
+    expect(rolloutSpec({ ...DEFAULT_ROLLOUT }, existing)).toStrictEqual({
+      workerConcurrency: null, disableDrain: null, drainTimeout: null
+    });
+    expect(rolloutSpec({ ...DEFAULT_ROLLOUT, workerConcurrency: 2 }, existing)).toStrictEqual({
+      workerConcurrency: 2, disableDrain: null, drainTimeout: null
+    });
+    expect(rolloutSpec({ ...DEFAULT_ROLLOUT })).toStrictEqual({});
+  });
+
+  it('reads the options back from a Release, with defaults for what it does not state', () => {
+    expect(rolloutOf({
+      spec: {
+        workerConcurrency: 2, controlPlaneConcurrency: 1, disableDrain: true, drainTimeout: '10m0s'
+      }
+    })).toStrictEqual({
+      workerConcurrency: 2, controlPlaneConcurrency: 1, drain: false, drainTimeoutMinutes: 10
+    });
+    expect(rolloutOf({ spec: { drainTimeout: '45m' } }).drainTimeoutMinutes).toBe(45);
+    expect(rolloutOf(null)).toStrictEqual(DEFAULT_ROLLOUT);
+  });
+
+  it('knows how many control plane nodes can be away without losing the etcd quorum', () => {
+    expect([1, 2, 3, 4, 5, 7].map(maxControlPlaneConcurrency)).toStrictEqual([1, 1, 1, 1, 2, 3]);
+  });
+
+  it('names what is wrong before anything is sent', () => {
+    const codes = (r: any, cp = 3, w = 2) => rolloutProblems({ ...DEFAULT_ROLLOUT, ...r }, cp, w).map((p) => `${ p.field }:${ p.code }`);
+
+    expect(codes({})).toStrictEqual([]);
+    expect(codes({ workerConcurrency: 2 })).toStrictEqual([]);
+    expect(codes({ controlPlaneConcurrency: 2 })).toStrictEqual(['controlPlaneConcurrency:quorum']);
+    expect(codes({ controlPlaneConcurrency: 2 }, 5)).toStrictEqual([]);
+    expect(codes({ workerConcurrency: 3 })).toStrictEqual(['workerConcurrency:moreThanWorkers']);
+    expect(codes({ workerConcurrency: 0 })).toStrictEqual(['workerConcurrency:notANumber']);
+    expect(codes({ workerConcurrency: 1.5 })).toStrictEqual(['workerConcurrency:notANumber']);
+    expect(codes({ drainTimeoutMinutes: 0 })).toStrictEqual(['drainTimeoutMinutes:range']);
+    expect(codes({ drainTimeoutMinutes: 361 })).toStrictEqual(['drainTimeoutMinutes:range']);
+    // Node counts not known: only what needs no count is checked
+    expect(codes({ workerConcurrency: 9, controlPlaneConcurrency: 9 }, 0, 0)).toStrictEqual([]);
+    expect(rolloutProblems({ ...DEFAULT_ROLLOUT, controlPlaneConcurrency: 2 }, 3, 2)[0].params).toStrictEqual({ count: 3, max: 1 });
+  });
+});
+
+describe('upgradeFailure (J-UPGRADE-06)', () => {
+  const release = (conditions: any[], extra: any = {}) => ({
+    metadata: { generation: 2, annotations: extra.annotations || {} },
+    spec:     { version: '1.37.2-32.1-e3p.3' },
+    status:   {
+      observedGeneration: 2, version: '1.37.2-31.2-e3p.3', conditions, progress: extra.progress
+    },
+  });
+  const done = (type: string) => ({
+    type, status: 'True', reason: 'Succeeded', message: ''
+  });
+
+  it('says nothing for a running or an applied upgrade', () => {
+    expect(upgradeFailure(null).failed).toBe(false);
+    expect(upgradeFailure(release([done('LCMUpgraded'), {
+      type: 'OSUpgraded', status: 'False', reason: 'InProgress', message: 'Plan elemental-os-worker-16-1 is currently applying on: [w1]'
+    }]))).toMatchObject({
+      failed: false, retrying: false, gaveUp: false
+    });
+  });
+
+  it('shows a retry in progress as the Lifecycle Manager still trying: no action needed', () => {
+    const f = upgradeFailure(release([done('LCMUpgraded'), {
+      type: 'OSUpgraded', status: 'False', reason: 'InProgress', message: 'Retry 1 of 3 in progress after: Plan elemental-os-worker-16-1 failed: Job has reached the specified backoff limit. Still cordoned: w1'
+    }], { progress: { percent: 40, failedNodes: ['w1'] } }));
+
+    expect(f).toMatchObject({
+      failed: false, retrying: true, gaveUp: false, phases: ['OSUpgraded'], nodes: ['w1']
+    });
+    expect(f.message).toContain('Still cordoned: w1');
+  });
+
+  it('shows a failure that waits for its retry with phase, node and reason', () => {
+    const f = upgradeFailure(release([done('LCMUpgraded'), {
+      type: 'OSUpgraded', status: 'False', reason: 'Failed', message: 'Plan elemental-os-worker-16-1 failed: Job was active longer than specified deadline. Still cordoned: w1. Retry 1 of 3 follows once the failed job has been removed'
+    }], { progress: { percent: 40, failedNodes: ['w1'] } }));
+
+    expect(f).toMatchObject({
+      failed: true, retrying: true, gaveUp: false, phases: ['OSUpgraded'], nodes: ['w1']
+    });
+  });
+
+  it('knows when the Lifecycle Manager gave up: only then is a retry the user\'s to ask for', () => {
+    const conds = [done('LCMUpgraded'), {
+      type: 'KubernetesUpgraded', status: 'False', reason: 'Failed', message: 'Plan elemental-kubernetes-worker failed: boom. Still cordoned: w2. Giving up after 3 retries'
+    }];
+    const f = upgradeFailure(release(conds, { progress: { percent: 70, failedNodes: ['w2'] } }));
+
+    expect(f).toMatchObject({
+      failed: true, retrying: false, gaveUp: true, phases: ['KubernetesUpgraded'], nodes: ['w2'], retryRequested: ''
+    });
+    expect(upgradeFailure(release(conds, { annotations: { [RETRY_ANNOTATION]: '2026-12-07T05:00:00Z' } })).retryRequested).toBe('2026-12-07T05:00:00Z');
+  });
+
+  it('names a failed pre-flight and a failed chart phase as phases too, and ignores a status of the spec before', () => {
+    expect(upgradeFailure(release([{
+      type: 'PreflightPassed', status: 'False', reason: 'Failed', message: 'The upgrade does not start: RegistryReachable: no route to host'
+    }])).phases).toStrictEqual(['PreflightPassed']);
+    expect(upgradeFailure(release([{
+      type: 'HelmChartsUpgraded', status: 'False', reason: 'Failed', message: 'chart metallb: upgrade failed'
+    }])).phases).toStrictEqual(['HelmChartsUpgraded']);
+    const stale = release([{
+      type: 'OSUpgraded', status: 'False', reason: 'Failed', message: 'x. Giving up after 3 retries'
+    }]);
+
+    stale.metadata.generation = 3;
+    expect(upgradeFailure(stale).failed).toBe(false);
+  });
+
+  it('asks for a retry with one annotation and nothing else', () => {
+    expect(retryPatch(new Date('2026-12-07T05:00:00.123Z'))).toStrictEqual({ metadata: { annotations: { 'lifecycle.suse.com/retry-requested': '2026-12-07T05:00:00Z' } } });
   });
 });
