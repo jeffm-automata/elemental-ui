@@ -432,7 +432,7 @@ export function nodeFacts(nodes: any[]): NodeFacts[] {
 }
 
 export interface PreflightCheck {
-  key: 'settled' | 'nodesReady' | 'noneCordoned' | 'noUpgradeRunning' | 'newer' | 'accepted';
+  key: 'settled' | 'nodesReady' | 'noneCordoned' | 'noUpgradeRunning' | 'newer' | 'notWithdrawn' | 'accepted';
   /** null: could not be checked */
   passed: boolean | null;
   params: Record<string, any>;
@@ -444,8 +444,12 @@ export interface PreflightCheck {
  * Manager's admission webhook validates it): undefined = not run yet, '' = accepted.
  * `currentVersion` is the release the cluster was created from, used while no Release exists.
  * `readiness` is the state of upgradeReadiness(): 'waiting' blocks the upgrade, 'unknown' does not.
+ * `catalogEntry` is the release catalog's entry for the target, whether it was selected or typed by hand
+ * (pickedRelease): a withdrawn entry fails the check `notWithdrawn` with the reason its administrator gave,
+ * so a withdrawn release cannot be started from this page (0.7.7; before, a typed one was only warned about).
+ * undefined leaves the check out (callers from before 0.7.7), null means the catalog does not hold the target.
  */
-export function preflight(nodes: NodeFacts[] | null, release: any, target: ReleaseRef | null, dryRunError?: string, currentVersion?: string, readiness?: ReadinessState): PreflightCheck[] {
+export function preflight(nodes: NodeFacts[] | null, release: any, target: ReleaseRef | null, dryRunError?: string, currentVersion?: string, readiness?: ReadinessState, catalogEntry?: ReleaseOption | null): PreflightCheck[] {
   const notReady = (nodes || []).filter((n) => !n.ready).map((n) => n.name);
   const cordoned = (nodes || []).filter((n) => n.cordoned).map((n) => n.name);
   const state = upgradeState(release);
@@ -456,6 +460,17 @@ export function preflight(nodes: NodeFacts[] | null, release: any, target: Relea
   // Rancher's changes after the import are finished (upgradeReadiness). Left out when the caller does not say.
   const settled: PreflightCheck[] = readiness === undefined ? [] : [{
     key: 'settled', passed: readiness === 'ready' ? true : (readiness === 'waiting' ? false : null), params: {}
+  }];
+
+  // Withdrawn in the release catalog: refused here, with the reason. A target the catalog does not hold cannot
+  // be judged here; the Lifecycle Manager refuses a release withdrawn in its registry (the check `accepted`).
+  const reason = `${ catalogEntry?.withdrawnReason || '' }`.trim();
+  const notWithdrawn: PreflightCheck[] = catalogEntry === undefined ? [] : [{
+    key:    'notWithdrawn',
+    passed: catalogEntry === null ? null : !catalogEntry.withdrawn,
+    params: {
+      version: target?.version || '', reason: reason && !/[.!?]$/.test(reason) ? `${ reason }.` : reason, hasReason: reason ? 'yes' : 'no'
+    }
   }];
 
   return [
@@ -472,6 +487,7 @@ export function preflight(nodes: NodeFacts[] | null, release: any, target: Relea
     {
       key: 'newer', passed: !target ? null : (!current ? true : (Number.isNaN(cmp) ? null : cmp > 0)), params: { target: target?.version || '', current }
     },
+    ...notWithdrawn,
     {
       key: 'accepted', passed: dryRunError === undefined ? null : dryRunError === '', params: { error: dryRunError || '' }
     },
@@ -481,6 +497,108 @@ export function preflight(nodes: NodeFacts[] | null, release: any, target: Relea
 /** The upgrade may be started when nothing failed and the dry run was accepted. Unknown checks do not block. */
 export function preflightPassed(checks: PreflightCheck[]): boolean {
   return checks.every((c) => c.passed !== false) && checks.find((c) => c.key === 'accepted')?.passed === true;
+}
+
+export type ClusterCheckState = 'Passed' | 'Failed' | 'Unknown';
+
+export interface ClusterCheck {
+  /** UpgradePath, RegistryReachable or NodeDiskSpace (names of the Lifecycle Manager) */
+  name: string;
+  state: ClusterCheckState;
+  /** The Lifecycle Manager's own sentence: what was checked and, when failed, what is wrong */
+  message: string;
+}
+
+export interface ClusterPreflight {
+  /** The Release carries the outcome of the Lifecycle Manager's checks for its current spec */
+  present: boolean;
+  /** Release version the checks were made for */
+  version: string;
+  /** No check failed. The upgrade does not start while this is false. */
+  passed: boolean;
+  /** A check failed: nothing was changed, the checks are repeated and the upgrade starts when they pass */
+  blocked: boolean;
+  checkedAt: string;
+  checks: ClusterCheck[];
+  /** The message of the PreflightPassed condition: the failed checks in one sentence */
+  summary: string;
+}
+
+/**
+ * The checks the Lifecycle Manager itself made before the upgrade (Release status.preflight and the condition
+ * PreflightPassed; Lifecycle Manager 0.3.1-e3p.8 and later): valid upgrade path, registry reachable, free disk
+ * space on the nodes. They run in the cluster after the Release is written and before anything is changed, and
+ * are readable through the Kubernetes API by whoever started the upgrade. `present` is false for an older
+ * Lifecycle Manager, for a change of chart values (no node is visited, no check is made), and while the status
+ * still describes the spec before the last edit.
+ */
+export function clusterPreflight(release: any): ClusterPreflight {
+  const none: ClusterPreflight = {
+    present: false, version: '', passed: false, blocked: false, checkedAt: '', checks: [], summary: ''
+  };
+  const pf = release?.status?.preflight;
+
+  if (!pf || !isObserved(release) || `${ pf.version || '' }` !== `${ release?.spec?.version || '' }`) {
+    return none;
+  }
+  const states: ClusterCheckState[] = ['Passed', 'Failed', 'Unknown'];
+  const checks: ClusterCheck[] = (Array.isArray(pf.checks) ? pf.checks : []).filter((c: any) => !!c?.name).map((c: any) => ({
+    name:    `${ c.name }`,
+    state:   states.includes(c.state) ? c.state : 'Unknown',
+    message: `${ c.message || '' }`,
+  }));
+  const passed = pf.passed === true;
+
+  return {
+    present:   true,
+    version:   `${ pf.version }`,
+    passed,
+    // Applied already: the checks belong to an upgrade that is over
+    blocked:   !passed && upgradeState(release) !== 'applied',
+    checkedAt: `${ pf.checkedAt || '' }`,
+    checks,
+    summary:   `${ cond(release, 'PreflightPassed')?.message || '' }`,
+  };
+}
+
+export interface ReleaseProgress {
+  /** The Release carries a progress value for its current spec */
+  present: boolean;
+  /** 0 to 100; 100 only when the release is applied */
+  percent: number;
+  nodesUpgraded: number;
+  nodesTotal: number;
+  /** Preflight, LCM, ManifestResolved, PriorityHelmCharts, OS, Kubernetes, HelmCharts or Done */
+  phase: string;
+  /** Nodes an upgrade job is running on right now */
+  currentNodes: string[];
+}
+
+/**
+ * How far the upgrade has come, as the Lifecycle Manager states it (Release status.progress; 0.3.1-e3p.8 and
+ * later): a percent and "n of m nodes". The page shows this value and computes none of its own, so the page,
+ * the API and the parity harness's sampler read the same number. The Lifecycle Manager does not let it go
+ * back within one generation of the Release. `present` is false for an older Lifecycle Manager and while the
+ * status still describes the spec before the last edit.
+ */
+export function releaseProgress(release: any): ReleaseProgress {
+  const p = release?.status?.progress;
+  const whole = (n: any) => (Number.isFinite(Number(n)) ? Math.max(0, Math.trunc(Number(n))) : 0);
+
+  if (!p || !isObserved(release) || !Number.isFinite(Number(p.percent))) {
+    return {
+      present: false, percent: 0, nodesUpgraded: 0, nodesTotal: 0, phase: '', currentNodes: []
+    };
+  }
+
+  return {
+    present:       true,
+    percent:       Math.min(100, whole(p.percent)),
+    nodesUpgraded: whole(p.nodesUpgraded),
+    nodesTotal:    whole(p.nodesTotal),
+    phase:         `${ p.phase || '' }`,
+    currentNodes:  (Array.isArray(p.currentNodes) ? p.currentNodes : []).map((n: any) => `${ n }`).filter((n: string) => !!n),
+  };
 }
 
 export interface RunningVersion {

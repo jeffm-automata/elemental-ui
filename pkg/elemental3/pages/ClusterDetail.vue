@@ -13,7 +13,7 @@ import {
   clusterEvents, clusterState, conditionRows, currentPhase, isProvisioned, machineRows, poolRows, problems, progressPhases
 } from '../lib/status';
 import {
-  RELEASE_API, appliedVersion, buildRelease, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed,
+  RELEASE_API, appliedVersion, buildRelease, clusterPreflight, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed, releaseProgress,
   pickedText, runningByPool, upgradePhases, upgradeReadiness, upgradeState, SUC_CHART_SETTING, SUC_NAME, SUC_NAMESPACE
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
@@ -853,7 +853,21 @@ export default {
     },
 
     preflightChecks() {
-      return preflight(this.nodeList, this.release, this.target, this.dryRunFor === this.targetText ? this.dryRunError : undefined, this.currentRelease?.version, this.readiness ? this.readiness.state : 'unknown');
+      // The catalog's word on the target, selected or typed: a withdrawn release is refused here (0.7.7).
+      // Where the picker does not read the catalog there is nothing to say and the check is left out.
+      const entry = this.releasesFrom === 'catalog' ? (this.picked || null) : undefined;
+
+      return preflight(this.nodeList, this.release, this.target, this.dryRunFor === this.targetText ? this.dryRunError : undefined, this.currentRelease?.version, this.readiness ? this.readiness.state : 'unknown', entry);
+    },
+
+    /** The checks the Lifecycle Manager made in the cluster before the upgrade (Release status.preflight) */
+    lcmPreflight() {
+      return clusterPreflight(this.release);
+    },
+
+    /** The progress value the Lifecycle Manager states (Release status.progress) */
+    lcmProgress() {
+      return releaseProgress(this.release);
     },
 
     canUpgrade() {
@@ -2530,6 +2544,68 @@ export default {
               :data-state="upgrade"
             >{{ t(`elemental3.release.state.${ upgrade }`) }}</span>
           </h4>
+          <div
+            v-if="lcmProgress.present"
+            class="e3-upgrade-percent mb-10"
+            data-testid="elemental3-upgrade-percent"
+            :data-percent="lcmProgress.percent"
+            :data-nodes-upgraded="lcmProgress.nodesUpgraded"
+            :data-nodes-total="lcmProgress.nodesTotal"
+            :data-phase="lcmProgress.phase"
+          >
+            <div
+              class="e3-bar"
+              role="progressbar"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              :aria-valuenow="lcmProgress.percent"
+            >
+              <div
+                class="e3-bar-fill"
+                :style="{ width: `${ lcmProgress.percent }%` }"
+              />
+            </div>
+            <span>
+              <b>{{ t('elemental3.release.percent', { percent: lcmProgress.percent }) }}</b>
+              · {{ t(componentChange.state === 'none' ? 'elemental3.release.nodesUpgraded' : 'elemental3.release.nodesNotVisited', { done: lcmProgress.nodesUpgraded, total: lcmProgress.nodesTotal }) }}
+              <template v-if="lcmProgress.currentNodes.length">
+                · {{ t('elemental3.release.currentNodes', { nodes: lcmProgress.currentNodes.join(', ') }) }}
+              </template>
+            </span>
+          </div>
+          <div
+            v-if="lcmPreflight.present"
+            class="mb-10"
+            data-testid="elemental3-cluster-preflight"
+            :data-passed="`${ lcmPreflight.passed }`"
+          >
+            <b>{{ t('elemental3.clusterPreflight.title', { version: lcmPreflight.version }) }}</b>
+            <span
+              v-if="lcmPreflight.checkedAt"
+              class="text-muted e3-small"
+            >{{ t('elemental3.clusterPreflight.checkedAt', { time: short(lcmPreflight.checkedAt) }) }}</span>
+            <Banner
+              v-if="lcmPreflight.blocked"
+              color="error"
+              data-testid="elemental3-cluster-preflight-blocked"
+              :label="t('elemental3.clusterPreflight.blocked', { version: lcmPreflight.version })"
+            />
+            <ul class="e3-checks">
+              <li
+                v-for="c in lcmPreflight.checks"
+                :key="c.name"
+                :data-testid="`elemental3-cluster-preflight-${ c.name }`"
+                :data-state="c.state"
+              >
+                <i
+                  class="icon"
+                  :class="checkIcon(c.state === 'Passed' ? true : (c.state === 'Failed' ? false : null))"
+                />
+                <b>{{ t(`elemental3.clusterPreflight.check.${ c.name }`, {}, true) }}</b>
+                {{ c.message }}
+              </li>
+            </ul>
+          </div>
           <ol class="e3-phases">
             <li
               v-for="p in upgradePhaseList"
@@ -3997,6 +4073,25 @@ export default {
       text-align: center;
     }
   }
+  .e3-upgrade-percent {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+
+    .e3-bar {
+      flex: 0 0 240px;
+      height: 10px;
+      border-radius: 5px;
+      background: var(--border);
+      overflow: hidden;
+    }
+
+    .e3-bar-fill {
+      height: 100%;
+      background: var(--success);
+    }
+  }
+
   .e3-checks {
     list-style: none;
     padding: 0;

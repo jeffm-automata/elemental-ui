@@ -519,7 +519,7 @@ elemental3:
       notComparable: version cannot be compared with the current one
       otherLineage: another lineage than the current release
       withdrawn: withdrawn from the release catalog by its administrator
-    pickedWithdrawn: '{version} was withdrawn from the release catalog and is not offered. Reason given: {reason} It can still be pulled, so Upgrade is not disabled; choose another release unless you were told to use this one.'
+    pickedWithdrawn: '{version} was withdrawn from the release catalog and cannot be started from this page. Reason given: {reason} Choose a release that is offered.'
     currentWithdrawn: 'The release this cluster runs, {version}, was withdrawn from the release catalog. Reason given: {reason} The cluster keeps working and the release stays available; upgrade to a release that is offered.'
     noReason: '(none).'
     upgrade: Upgrade
@@ -530,6 +530,10 @@ elemental3:
     interrupted: 'The cluster does not answer through Rancher right now. During an upgrade that is expected while a control plane node restarts. The progress below is the last state this page read ({time}); it continues by itself.'
     noLifecycleManager: 'The cluster has no Release API: the Elemental Lifecycle Manager is not installed in it.'
     progressTitle: 'Release {version}'
+    percent: '{percent}%'
+    nodesUpgraded: '{done} of {total} nodes upgraded'
+    nodesNotVisited: 'no node is upgraded for a change of chart values ({total} nodes)'
+    currentNodes: 'now on: {nodes}'
     state:
       none: No release
       pending: Accepted, not started
@@ -597,10 +601,22 @@ elemental3:
       ok: '{target} is newer than the current release {current}'
       failed: '{target} is not newer than the current release {current}'
       unknown: '{target} could not be compared with the current release'
+    notWithdrawn:
+      ok: '{version} is not withdrawn in the release catalog'
+      failed: '{version} was withdrawn from the release catalog and is refused. {hasReason, select, yes {Reason given: {reason}} other {No reason was given.}}'
+      unknown: 'The release catalog does not list {version}: whether it was withdrawn is decided by the Lifecycle Manager (next line)'
     accepted:
       ok: 'The Lifecycle Manager accepts this release (server-side dry run)'
       failed: 'The cluster refuses this release: {error}'
       unknown: 'Asking the cluster whether it accepts this release…'
+  clusterPreflight:
+    title: 'Checks by the Lifecycle Manager in the cluster, for {version}'
+    checkedAt: ' (last run {time})'
+    blocked: 'The upgrade to {version} has not started and nothing was changed: a check failed. The Lifecycle Manager repeats the checks every minute and starts the upgrade by itself when they pass. To give up, set another release.'
+    check:
+      UpgradePath: 'Upgrade path:'
+      RegistryReachable: 'Registry:'
+      NodeDiskSpace: 'Disk space on the nodes:'
 cluster:
   provider:
     elemental3-harvester: Elemental 3 on Harvester

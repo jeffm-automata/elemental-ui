@@ -222,3 +222,20 @@ create one machine that restores the snapshot from the bucket before RKE2 starts
 - While no control plane machine is healthy and Rancher does not reach the API, the badge reads "Control plane
   unreachable" and the Provisioning panel and the release say what is true (nothing is provisioned; the release is
   recorded in the cluster and cannot be read). During any restore the Provisioning panel names the restore.
+
+## Upgrade checks and progress (0.7.7)
+
+- **A withdrawn release is refused**, also when its reference is typed by hand. The check "not withdrawn" in the
+  list of checks before the upgrade fails with the reason from the release catalog (annotation
+  `lifecycle.suse.com/withdrawn` on the `AvailableRelease`), and "Upgrade" stays disabled. Before 0.7.7 a typed
+  withdrawn release was only warned about. A target the catalog does not list cannot be judged by the page; the
+  Lifecycle Manager refuses a release that is withdrawn in its registry (0.3.1-e3p.8 and later), and the page shows
+  that answer in the line of the server-side dry run.
+- **The Lifecycle Manager's own checks** (`Release` `status.preflight`, condition `PreflightPassed`; 0.3.1-e3p.8 and
+  later) are shown under the release: upgrade path, registry, disk space on the nodes, each with its state and the
+  Lifecycle Manager's sentence. While a check fails the page says that the upgrade has not started, that nothing was
+  changed, and that it starts by itself when the checks pass.
+- **Progress**: the percent and "n of m nodes upgraded" of `Release` `status.progress`, with the nodes an upgrade
+  job is running on. The page computes no number of its own: it shows what the API states
+  (`data-testid="elemental3-upgrade-percent"`, attributes `data-percent`, `data-nodes-upgraded`, `data-nodes-total`,
+  `data-phase`). With an older Lifecycle Manager neither block is shown.

@@ -1,5 +1,5 @@
 import {
-  appliedVersion, buildRelease, compareVersions, nodeFacts, offeredReleases, parseManifestRef, parseVersion, pickedText, preflight, preflightPassed, planPendingNodes, runningByPool, runningKubernetes, selects,
+  appliedVersion, buildRelease, clusterPreflight, compareVersions, nodeFacts, releaseProgress, offeredReleases, parseManifestRef, parseVersion, pickedText, preflight, preflightPassed, planPendingNodes, runningByPool, runningKubernetes, selects,
   upgradePhases, upgradeReadiness, upgradeState
 } from '../release';
 import webhookOrder from './webhook-order.json';
@@ -552,5 +552,181 @@ describe('pickedText', () => {
     expect(pickedText({ value: 'r/m:1.0.0', label: '1.0.0 (node image)' })).toBe('r/m:1.0.0');
     expect(pickedText(null)).toBe('');
     expect(pickedText(undefined)).toBe('');
+  });
+});
+
+// 0.7.7 (C2): a withdrawn release cannot be started from the page, also when its reference was typed by hand.
+describe('preflight: a release withdrawn in the catalog', () => {
+  const nodes = nodeFacts([{
+    metadata: { name: 'a', labels: {} }, spec: {}, status: { conditions: [{ type: 'Ready', status: 'True' }], nodeInfo: { kubeletVersion: 'v1.37.2+rke2r1' } }
+  }]);
+  const target = { registry: '192.0.2.5:5000/e3p/rke2-manifest', version: '1.37.2-30.1-e3p.9' };
+  const entry = (extra: any = {}) => ({
+    ...target, source: 'catalog' as const, lineage: 'suse-core', ...extra
+  });
+  const check = (checks: any[]) => checks.find((c) => c.key === 'notWithdrawn');
+
+  it('is refused with the reason its administrator gave, although the cluster would accept it', () => {
+    const checks = preflight(nodes, null, target, '', '1.37.2-30.1-e3p.7', 'ready', entry({ withdrawn: true, withdrawnReason: 'Defective: a refused chart value is never reported. Use 1.37.2-30.1-e3p.10 or later' }));
+
+    expect(check(checks).passed).toBe(false);
+    expect(check(checks).params).toStrictEqual({
+      version: '1.37.2-30.1-e3p.9', reason: 'Defective: a refused chart value is never reported. Use 1.37.2-30.1-e3p.10 or later.', hasReason: 'yes'
+    });
+    expect(checks.find((c) => c.key === 'accepted')?.passed).toBe(true);
+    expect(preflightPassed(checks)).toBe(false);
+  });
+
+  it('is refused without a reason too, and says that none was given', () => {
+    const checks = preflight(nodes, null, target, '', '1.37.2-30.1-e3p.7', 'ready', entry({ withdrawn: true, withdrawnReason: '  ' }));
+
+    expect(check(checks).passed).toBe(false);
+    expect(check(checks).params.hasReason).toBe('no');
+    expect(preflightPassed(checks)).toBe(false);
+  });
+
+  it('passes for a catalog entry that is offered', () => {
+    const checks = preflight(nodes, null, target, '', '1.37.2-30.1-e3p.7', 'ready', entry());
+
+    expect(check(checks).passed).toBe(true);
+    expect(preflightPassed(checks)).toBe(true);
+  });
+
+  it('is unknown, and does not block, for a target the catalog does not hold: the Lifecycle Manager decides', () => {
+    const checks = preflight(nodes, null, target, '', '1.37.2-30.1-e3p.7', 'ready', null);
+
+    expect(check(checks).passed).toBeNull();
+    expect(preflightPassed(checks)).toBe(true);
+    // ... and the Lifecycle Manager's refusal of a release withdrawn in its registry blocks through the dry run
+    const refused = preflight(nodes, null, target, 'release 1.37.2-30.1-e3p.9 is not a valid upgrade for this cluster: release 1.37.2-30.1-e3p.9 is withdrawn by its publisher and can not be applied: Defective', '1.37.2-30.1-e3p.7', 'ready', null);
+
+    expect(preflightPassed(refused)).toBe(false);
+    expect(refused.find((c) => c.key === 'accepted')?.params.error).toContain('withdrawn by its publisher');
+  });
+
+  it('is left out where the picker does not read the catalog, and stands before the dry run in the list', () => {
+    expect(preflight(nodes, null, target, '', '1.37.2-30.1-e3p.7', 'ready').map((c) => c.key)).not.toContain('notWithdrawn');
+    expect(preflight(nodes, null, target, '', '1.37.2-30.1-e3p.7', 'ready', entry()).map((c) => c.key)).toStrictEqual(['settled', 'nodesReady', 'noneCordoned', 'noUpgradeRunning', 'newer', 'notWithdrawn', 'accepted']);
+  });
+});
+
+describe('clusterPreflight: the checks the Lifecycle Manager made in the cluster', () => {
+  const release = (preflightStatus: any, extra: any = {}) => ({
+    metadata: { generation: 3 },
+    spec:     { version: '1.37.2-32.1-e3p.2', registry: '192.0.2.5:5000/e3p/rke2-manifest' },
+    status:   {
+      version:            '1.37.2-32.1-e3p.1',
+      observedGeneration: 3,
+      preflight:          preflightStatus,
+      conditions:         [
+        {
+          type: 'PreflightPassed', status: preflightStatus?.passed ? 'True' : 'False', reason: preflightStatus?.passed ? 'Succeeded' : 'Failed', message: preflightStatus?.passed ? 'All checks passed' : 'The upgrade does not start: RegistryReachable: The release manifest can not be read'
+        },
+        {
+          type: 'Applied', status: 'False', reason: preflightStatus?.passed ? 'InProgress' : 'Failed', message: ''
+        },
+      ],
+      ...extra,
+    },
+  });
+  const failed = {
+    version:   '1.37.2-32.1-e3p.2',
+    passed:    false,
+    checkedAt: '2026-12-06T10:00:00Z',
+    checks:    [
+      {
+        name: 'UpgradePath', state: 'Unknown', message: 'could not be checked'
+      },
+      {
+        name: 'RegistryReachable', state: 'Failed', message: 'The release manifest 192.0.2.5:5000/e3p/rke2-manifest:1.37.2-32.1-e3p.2 can not be read: no route to host'
+      },
+      {
+        name: 'NodeDiskSpace', state: 'Passed', message: 'No node of 5 reports disk pressure'
+      },
+    ]
+  };
+
+  it('shows every check with its state and the Lifecycle Manager\'s own sentence, and says the upgrade is blocked', () => {
+    const pf = clusterPreflight(release(failed));
+
+    expect(pf.present).toBe(true);
+    expect(pf.passed).toBe(false);
+    expect(pf.blocked).toBe(true);
+    expect(pf.version).toBe('1.37.2-32.1-e3p.2');
+    expect(pf.checkedAt).toBe('2026-12-06T10:00:00Z');
+    expect(pf.checks.map((c) => `${ c.name }=${ c.state }`)).toStrictEqual(['UpgradePath=Unknown', 'RegistryReachable=Failed', 'NodeDiskSpace=Passed']);
+    expect(pf.checks[1].message).toContain('no route to host');
+    expect(pf.summary).toContain('The upgrade does not start: RegistryReachable');
+  });
+
+  it('is not blocked when the checks passed', () => {
+    const pf = clusterPreflight(release({
+      ...failed, passed: true, checks: failed.checks.map((c) => ({ ...c, state: 'Passed' }))
+    }));
+
+    expect(pf.present).toBe(true);
+    expect(pf.passed).toBe(true);
+    expect(pf.blocked).toBe(false);
+  });
+
+  it('is absent for an older Lifecycle Manager, for another version than the spec, and while the status is of the spec before', () => {
+    expect(clusterPreflight(null).present).toBe(false);
+    expect(clusterPreflight(release(undefined)).present).toBe(false);
+    expect(clusterPreflight(release({ ...failed, version: '1.37.2-32.1-e3p.1' })).present).toBe(false);
+    expect(clusterPreflight({ ...release(failed), metadata: { generation: 4 } }).present).toBe(false);
+  });
+
+  it('reads a state it does not know as unknown and leaves out entries without a name', () => {
+    const pf = clusterPreflight(release({
+      ...failed,
+      checks: [{
+        name: 'New', state: 'Skipped', message: 'x'
+      }, { state: 'Failed' }]
+    }));
+
+    expect(pf.checks).toStrictEqual([{
+      name: 'New', state: 'Unknown', message: 'x'
+    }]);
+  });
+});
+
+describe('releaseProgress: the progress value the Lifecycle Manager states', () => {
+  const release = (progress: any, generation = 2, observed = 2) => ({
+    metadata: { generation }, spec: { version: '1.37.2-32.1-e3p.2' }, status: { observedGeneration: observed, progress }
+  });
+
+  it('gives the percent, n of m nodes, the phase and the nodes at work', () => {
+    expect(releaseProgress(release({
+      percent: 46, nodesUpgraded: 2, nodesTotal: 5, phase: 'OS', currentNodes: ['cp-c'], summary: '2 of 5 nodes upgraded (46%), phase OS'
+    }))).toStrictEqual({
+      present: true, percent: 46, nodesUpgraded: 2, nodesTotal: 5, phase: 'OS', currentNodes: ['cp-c']
+    });
+  });
+
+  it('is complete at 100 and has no nodes at work then', () => {
+    const p = releaseProgress(release({
+      percent: 100, nodesUpgraded: 5, nodesTotal: 5, phase: 'Done'
+    }));
+
+    expect(p.percent).toBe(100);
+    expect(p.currentNodes).toStrictEqual([]);
+  });
+
+  it('is absent for an older Lifecycle Manager and while the status is of the spec before: the page then shows no number', () => {
+    expect(releaseProgress(null).present).toBe(false);
+    expect(releaseProgress(release(undefined)).present).toBe(false);
+    expect(releaseProgress(release({
+      percent: 80, nodesUpgraded: 4, nodesTotal: 5
+    }, 3, 2)).present).toBe(false);
+    expect(releaseProgress(release({ nodesUpgraded: 4, nodesTotal: 5 })).present).toBe(false);
+  });
+
+  it('never shows more than 100 or a negative number', () => {
+    const p = releaseProgress(release({
+      percent: 250, nodesUpgraded: -1, nodesTotal: 5
+    }));
+
+    expect(p.percent).toBe(100);
+    expect(p.nodesUpgraded).toBe(0);
   });
 });
