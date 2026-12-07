@@ -275,3 +275,11 @@ create one machine that restores the snapshot from the bucket before RKE2 starts
   HarvesterMachineTemplate, with a test of the value read. No machine is replaced. The control plane template is
   not edited (`CONTROL_PLANE_TEMPLATE_EDIT = false`) until the lab has tried it. Without such an image the page
   says that new machines are upgraded after they join.
+
+## A check without a verdict, machines that catch up (0.7.10)
+
+- A pre-flight check of the Lifecycle Manager can be **Pending** (0.3.1-e3p.11: the free disk space of a node is
+  read twice and both readings must agree). The page shows "has not started yet, nothing has failed" instead of
+  the blocked banner.
+- **`status.catchUp`**: machines that joined after the release was applied and are being brought to it are shown
+  under the release as such; the release stays "applied" at 100%.

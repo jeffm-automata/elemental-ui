@@ -13,7 +13,7 @@ import {
   clusterEvents, clusterState, conditionRows, currentPhase, isProvisioned, machineRows, poolRows, problems, progressPhases
 } from '../lib/status';
 import {
-  DEFAULT_ROLLOUT, RELEASE_API, appliedVersion, buildRelease, clusterPreflight, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed, releaseProgress,
+  DEFAULT_ROLLOUT, RELEASE_API, appliedVersion, buildRelease, catchUp, clusterPreflight, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed, releaseProgress,
   isMissingRight, refusalReason, retryPatch, rolloutOf, rolloutProblems, targetFor, upgradeFailure,
   pickedText, runningByPool, upgradePhases, upgradeReadiness, upgradeState, SUC_CHART_SETTING, SUC_NAME, SUC_NAMESPACE
 } from '../lib/release';
@@ -904,6 +904,11 @@ export default {
     /** The checks the Lifecycle Manager made in the cluster before the upgrade (Release status.preflight) */
     lcmPreflight() {
       return clusterPreflight(this.release);
+    },
+
+    /** Machines that joined after the release was applied and are being brought to it (Release status.catchUp) */
+    lcmCatchUp() {
+      return catchUp(this.release);
     },
 
     /** The progress value the Lifecycle Manager states (Release status.progress) */
@@ -2868,6 +2873,20 @@ export default {
             </span>
           </div>
           <div
+            v-if="lcmCatchUp.present"
+            class="mb-10"
+            data-testid="elemental3-catch-up"
+            :data-failed="`${ lcmCatchUp.failed }`"
+          >
+            <Banner
+              :color="lcmCatchUp.failed ? 'error' : 'info'"
+              :label="t(lcmCatchUp.failed ? 'elemental3.catchUp.failed' : 'elemental3.catchUp.running', { version: release.spec.version, nodes: lcmCatchUp.nodes.join(', '), count: lcmCatchUp.nodes.length }, true)"
+            />
+            <div class="e3-small">
+              {{ lcmCatchUp.message }}
+            </div>
+          </div>
+          <div
             v-if="failure.failed || failure.retrying"
             class="mb-10"
             data-testid="elemental3-upgrade-failure"
@@ -2919,6 +2938,12 @@ export default {
               color="error"
               data-testid="elemental3-cluster-preflight-blocked"
               :label="t('elemental3.clusterPreflight.blocked', { version: lcmPreflight.version })"
+            />
+            <Banner
+              v-if="lcmPreflight.pending"
+              color="info"
+              data-testid="elemental3-cluster-preflight-pending"
+              :label="t('elemental3.clusterPreflight.pending', { version: lcmPreflight.version })"
             />
             <ul class="e3-checks">
               <li

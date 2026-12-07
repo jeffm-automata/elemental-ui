@@ -1,5 +1,5 @@
 import {
-  DEFAULT_ROLLOUT, RETRY_ANNOTATION, isMissingRight, isWebhookRefusal, refusalReason, targetFor, appliedVersion, buildRelease, clusterPreflight, compareVersions, maxControlPlaneConcurrency, nodeFacts, releaseProgress, retryPatch, rolloutOf, rolloutProblems, rolloutSpec, upgradeFailure, offeredReleases, parseManifestRef, parseVersion, pickedText, preflight, preflightPassed, planPendingNodes, runningByPool, runningKubernetes, selects,
+  DEFAULT_ROLLOUT, RETRY_ANNOTATION, catchUp, isMissingRight, isWebhookRefusal, refusalReason, targetFor, appliedVersion, buildRelease, clusterPreflight, compareVersions, maxControlPlaneConcurrency, nodeFacts, releaseProgress, retryPatch, rolloutOf, rolloutProblems, rolloutSpec, upgradeFailure, offeredReleases, parseManifestRef, parseVersion, pickedText, preflight, preflightPassed, planPendingNodes, runningByPool, runningKubernetes, selects,
   upgradePhases, upgradeReadiness, upgradeState
 } from '../release';
 import webhookOrder from './webhook-order.json';
@@ -924,5 +924,86 @@ describe('targetFor: a typed bare version (L2 finding 2)', () => {
 
   it('takes a whole reference as it is, whatever is known', () => {
     expect(targetFor('reg/x/rke2-manifest:1.2.3', 'reg/a/rke2-manifest', '', [])).toStrictEqual({ registry: 'reg/x/rke2-manifest', version: '1.2.3' });
+  });
+});
+
+// 0.7.10 (C3c): what the first full lab run found (reports/RUNB.md, findings 2 and 3).
+describe('a pre-flight check without a verdict, and machines that catch up', () => {
+  const release = (status: any) => ({
+    metadata: { generation: 2 },
+    spec:     { version: '1.37.2-32.1-e3p.3' },
+    status:   {
+      observedGeneration: 2, version: '1.37.2-31.2-e3p.3', ...status
+    }
+  });
+
+  it('shows a pending check as waiting, not as blocked', () => {
+    const pf = clusterPreflight(release({
+      preflight: {
+        version: '1.37.2-32.1-e3p.3',
+        passed:  false,
+        pending: true,
+        checks:  [
+          {
+            name: 'UpgradePath', state: 'Passed', message: 'ok'
+          },
+          {
+            name: 'NodeDiskSpace', state: 'Pending', message: 'node cp1 has 7.5 GiB free on its filesystem: a second reading at least 20s later has to agree'
+          },
+        ]
+      },
+      conditions: [{
+        type: 'PreflightPassed', status: 'False', reason: 'Pending', message: 'The upgrade has not started yet, a check has no verdict'
+      }],
+    }));
+
+    expect(pf).toMatchObject({
+      present: true, passed: false, blocked: false, pending: true
+    });
+    expect(pf.checks[1].state).toBe('Pending');
+  });
+
+  it('a failed check beside a pending one is blocked, not pending', () => {
+    const pf = clusterPreflight(release({
+      preflight: {
+        version: '1.37.2-32.1-e3p.3',
+        passed:  false,
+        checks:  [{
+          name: 'RegistryReachable', state: 'Failed', message: 'x'
+        }, {
+          name: 'NodeDiskSpace', state: 'Pending', message: 'y'
+        }]
+      }
+    }));
+
+    expect(pf).toMatchObject({ blocked: true, pending: false });
+  });
+
+  it('reports machines that are brought to an applied release as catching up, with the upgrade still applied', () => {
+    const r = {
+      metadata: { generation: 2 },
+      spec:     { version: '1.37.2-32.1-e3p.3' },
+      status:   {
+        observedGeneration: 2,
+        version:            '1.37.2-32.1-e3p.3',
+        conditions:         [{
+          type: 'Applied', status: 'True', reason: 'Succeeded'
+        }],
+        progress: {
+          percent: 100, nodesUpgraded: 5, nodesTotal: 5, phase: 'Done'
+        },
+        catchUp: {
+          nodes: ['md-0-x'], message: 'OS: Plan elemental-os-worker-16-1 is currently applying on: [md-0-x]', since: '2026-12-07T15:00:00Z'
+        },
+      }
+    };
+
+    expect(catchUp(r)).toStrictEqual({
+      present: true, nodes: ['md-0-x'], message: 'OS: Plan elemental-os-worker-16-1 is currently applying on: [md-0-x]', failed: false, since: '2026-12-07T15:00:00Z'
+    });
+    expect(upgradeState(r)).toBe('applied');
+    expect(releaseProgress(r).percent).toBe(100);
+    expect(catchUp({ ...r, status: { ...r.status, catchUp: undefined } }).present).toBe(false);
+    expect(catchUp(null).present).toBe(false);
   });
 });

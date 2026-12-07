@@ -726,7 +726,7 @@ export function preflightPassed(checks: PreflightCheck[]): boolean {
   return checks.every((c) => c.passed !== false) && checks.find((c) => c.key === 'accepted')?.passed === true;
 }
 
-export type ClusterCheckState = 'Passed' | 'Failed' | 'Unknown';
+export type ClusterCheckState = 'Passed' | 'Failed' | 'Unknown' | 'Pending';
 
 export interface ClusterCheck {
   /** UpgradePath, RegistryReachable or NodeDiskSpace (names of the Lifecycle Manager) */
@@ -745,6 +745,8 @@ export interface ClusterPreflight {
   passed: boolean;
   /** A check failed: nothing was changed, the checks are repeated and the upgrade starts when they pass */
   blocked: boolean;
+  /** No check failed and at least one has no verdict yet (0.3.1-e3p.11: free disk space is read twice): the upgrade waits */
+  pending: boolean;
   checkedAt: string;
   checks: ClusterCheck[];
   /** The message of the PreflightPassed condition: the failed checks in one sentence */
@@ -761,14 +763,14 @@ export interface ClusterPreflight {
  */
 export function clusterPreflight(release: any): ClusterPreflight {
   const none: ClusterPreflight = {
-    present: false, version: '', passed: false, blocked: false, checkedAt: '', checks: [], summary: ''
+    present: false, version: '', passed: false, blocked: false, pending: false, checkedAt: '', checks: [], summary: ''
   };
   const pf = release?.status?.preflight;
 
   if (!pf || !isObserved(release) || `${ pf.version || '' }` !== `${ release?.spec?.version || '' }`) {
     return none;
   }
-  const states: ClusterCheckState[] = ['Passed', 'Failed', 'Unknown'];
+  const states: ClusterCheckState[] = ['Passed', 'Failed', 'Unknown', 'Pending'];
   const checks: ClusterCheck[] = (Array.isArray(pf.checks) ? pf.checks : []).filter((c: any) => !!c?.name).map((c: any) => ({
     name:    `${ c.name }`,
     state:   states.includes(c.state) ? c.state : 'Unknown',
@@ -781,10 +783,44 @@ export function clusterPreflight(release: any): ClusterPreflight {
     version:   `${ pf.version }`,
     passed,
     // Applied already: the checks belong to an upgrade that is over
-    blocked:   !passed && upgradeState(release) !== 'applied',
+    blocked:   !passed && upgradeState(release) !== 'applied' && checks.some((c) => c.state === 'Failed'),
+    pending:   !passed && upgradeState(release) !== 'applied' && !checks.some((c) => c.state === 'Failed') && checks.some((c) => c.state === 'Pending'),
     checkedAt: `${ pf.checkedAt || '' }`,
     checks,
     summary:   `${ cond(release, 'PreflightPassed')?.message || '' }`,
+  };
+}
+
+export interface CatchUp {
+  /** Nodes are being brought to a release that is applied already */
+  present: boolean;
+  nodes: string[];
+  /** What is being done about them, in the Lifecycle Manager's words */
+  message: string;
+  failed: boolean;
+  since: string;
+}
+
+/**
+ * Machines that joined after the release was applied and do not run it yet (Release status.catchUp, Lifecycle
+ * Manager 0.3.1-e3p.11). It is the state of those machines: the upgrade stays applied and its progress stays at
+ * 100. Before 0.3.1-e3p.11 such a machine took the Release back to "in progress, 99%".
+ */
+export function catchUp(release: any): CatchUp {
+  const c = release?.status?.catchUp;
+
+  if (!c || !isObserved(release)) {
+    return {
+      present: false, nodes: [], message: '', failed: false, since: ''
+    };
+  }
+
+  return {
+    present: true,
+    nodes:   (Array.isArray(c.nodes) ? c.nodes : []).map((n: any) => `${ n }`).filter((n: string) => !!n),
+    message: `${ c.message || '' }`,
+    failed:  c.failed === true,
+    since:   `${ c.since || '' }`,
   };
 }
 
