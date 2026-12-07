@@ -533,6 +533,10 @@ elemental3:
     noReason: '(none).'
     upgrade: Upgrade
     upgradeFailed: 'The Release was not accepted: {error}'
+    recordInstalled:
+      text: 'The Lifecycle Manager of this cluster has no record of the installed release. The cluster was created from {version}.'
+      button: 'Record {version} as installed'
+      note: 'Writes one Release that names the installed version. Lifecycle Manager 0.3.1-e3p.10 and later asks each node what it runs and visits none; an older one cordons each node once and pulls the OS image (no reboot). Afterwards the page shows the release, and an upgrade shows its checks and progress.'
     afterImport: 'Upgrades become available here once the machines are up and Rancher has imported the cluster.'
     notVisible: 'The release of this cluster cannot be read or changed by your account: the Release object lives in the workload cluster and is reached through Rancher, and no imported Rancher cluster for this cluster is visible to you. Missing: membership of the imported Rancher cluster with get, list, create and patch on releases.lifecycle.suse.com.'
     notReady: 'The release can be read once Rancher has imported the cluster and it is ready.'
@@ -627,6 +631,13 @@ elemental3:
       UpgradePath: 'Upgrade path:'
       RegistryReachable: 'Registry:'
       NodeDiskSpace: 'Disk space on the nodes:'
+  nodeImage:
+    ready: 'New machines of this cluster would still start from an older node image: {templates}. This Harvester has a node image of release {release}: {image}.'
+    use: 'Start new worker machines at {release}'
+    noImage: 'This Harvester has no node image of release {release} (no imported image carries the annotation elemental.suse.com/release-manifest for it). New machines start from the image the cluster was created with and are upgraded after they join.'
+    done: 'Worker machine template updated ({what}). No machine was replaced; the next new worker starts from this image.'
+    controlPlane: 'Not changed: the control plane machine template {templates}. A new control plane machine starts from that image and is upgraded after it joins.'
+    failed: 'The machine template could not be updated: {error}'
   rollout:
     show: 'Upgrade options'
     hide: 'Hide upgrade options'

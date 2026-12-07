@@ -257,3 +257,21 @@ create one machine that restores the snapshot from the bucket before RKE2 starts
   Machine), offered only while etcd would keep its quorum: three or more control plane machines, every other
   one Running with a healthy node, no rollout of the control plane, no upgrade or restore running. Otherwise the
   button is disabled and its title says why.
+
+## What the lab found with 0.7.7, and node images after an upgrade (0.7.9)
+
+- **A webhook's refusal is not a missing right.** An admission webhook answers HTTP 403 like a missing right
+  does. The page now tells them apart by the text and shows the Lifecycle Manager's reason alone, without
+  "Missing right: create releases.lifecycle.suse.com".
+- **A typed bare version on a cluster with no `Release`** takes the repository of the catalog entry with that
+  version (or the one repository all known releases share), so the "not withdrawn" check is reached. Where the
+  repository cannot be decided the page still asks for the whole reference.
+- **Record the installed release.** A cluster created from a node image has no `Release`. When the page knows what
+  the cluster was created from, one button writes the `Release` of that version. Lifecycle Manager 0.3.1-e3p.10
+  asks the nodes what they run and visits none; an older one cordons each node once.
+- **Node image after an upgrade** (`lib/nodeimage.ts`). When the `Release` is applied and this Harvester has an
+  imported image annotated `elemental.suse.com/release-manifest: <repository>:<version>` for it, the page offers
+  "Start new worker machines at <release>": one JSON patch of the image name inside the existing worker
+  HarvesterMachineTemplate, with a test of the value read. No machine is replaced. The control plane template is
+  not edited (`CONTROL_PLANE_TEMPLATE_EDIT = false`) until the lab has tried it. Without such an image the page
+  says that new machines are upgraded after they join.

@@ -14,10 +14,11 @@ import {
 } from '../lib/status';
 import {
   DEFAULT_ROLLOUT, RELEASE_API, appliedVersion, buildRelease, clusterPreflight, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed, releaseProgress,
-  retryPatch, rolloutOf, rolloutProblems, upgradeFailure,
+  isMissingRight, refusalReason, retryPatch, rolloutOf, rolloutProblems, targetFor, upgradeFailure,
   pickedText, runningByPool, upgradePhases, upgradeReadiness, upgradeState, SUC_CHART_SETTING, SUC_NAME, SUC_NAMESPACE
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
+import { nodeImagePlan } from '../lib/nodeimage';
 import {
   CATALOG_PATH, catalogLabel, componentText, currentLineage, knownReleases, notOfferedGroups, pickedRelease, withdrawnReason
 } from '../lib/catalog';
@@ -164,27 +165,31 @@ export default {
       readinessFacts:        {
         wantedChart: undefined, app: undefined, deployment: undefined, plans: undefined
       },
-      readinessRead:    0,
+      readinessRead:      0,
       // true / false: the workload cluster serves the Release API or answers 404; undefined: not known
-      releaseApi:       undefined,
-      targetKey:        '',
+      releaseApi:         undefined,
+      targetKey:          '',
       // How nodes are taken out of service for the upgrade (J-UPGRADE-04); filled from the cluster's Release when it has one
-      rollout:          { ...DEFAULT_ROLLOUT },
-      rolloutFrom:      '',
-      showRollout:      false,
-      dryRunError:      undefined,
-      dryRunFor:        '',
-      busy:             '',
-      actionError:      '',
-      confirmDelete:    false,
+      rollout:            { ...DEFAULT_ROLLOUT },
+      rolloutFrom:        '',
+      // Disk images of the cluster's Harvester (for the node image of the applied release); null: not read or not readable
+      harvesterImages:    null,
+      harvesterImagesFor: '',
+      nodeImageDone:      '',
+      showRollout:        false,
+      dryRunError:        undefined,
+      dryRunFor:          '',
+      busy:               '',
+      actionError:        '',
+      confirmDelete:      false,
       // Pool key of the scale-down waiting for confirmation
-      confirmScaleDown: '',
+      confirmScaleDown:   '',
       // Name of the machine whose replacement waits for confirmation
-      confirmReplace:   '',
-      timer:            null,
-      lastRefresh:      '',
+      confirmReplace:     '',
+      timer:              null,
+      lastRefresh:        '',
       // When the workload cluster last answered
-      lastWorkloadRead: '',
+      lastWorkloadRead:   '',
     };
   },
 
@@ -829,14 +834,32 @@ export default {
       if (!key) {
         return null;
       }
-      const full = parseManifestRef(key);
 
-      if (full && key.includes('/')) {
-        return full;
-      }
-      const registry = this.release?.spec?.registry || this.currentRelease?.registry || '';
+      // A bare version takes the repository of the cluster's release; without one, the catalog's (0.7.9)
+      return targetFor(key, this.release?.spec?.registry || '', this.currentRelease?.registry || '', this.knownReleases);
+    },
 
-      return registry ? { registry, version: key } : null;
+    /** The release the Lifecycle Manager reports as applied, with its repository; null while none is or an upgrade runs */
+    appliedRef() {
+      const version = appliedVersion(this.release);
+
+      return version && this.upgrade === 'applied' && this.release?.spec?.registry ? { registry: this.release.spec.registry, version } : null;
+    },
+
+    /** What to do about the machine templates after an upgrade in place (lib/nodeimage.ts) */
+    nodeImage() {
+      const pools = this.pools.map((p) => ({
+        role: p.role, pool: p.name, templateName: p.templateName, template: this.templates[p.templateName]
+      }));
+      const first = pools.map((p) => `${ p.template?.spec?.template?.spec?.volumes?.find((v) => !!v?.imageName)?.imageName || '' }`).find((n) => n.includes('/')) || '';
+      const busy = !!this.busy || this.upgradeRunning || !!this.activeRestore || !!rolloutRunning(this.controlPlane, this.machineDeployments, this.machines);
+
+      return nodeImagePlan(this.appliedRef, pools, this.harvesterImages, first.split('/')[0], busy);
+    },
+
+    /** No Release yet although the cluster's Lifecycle Manager serves the API and the page knows what the cluster was created from */
+    canRecordInstalled() {
+      return !this.release && this.releaseApi === true && !!this.createdFrom && this.rancherReady && !this.releaseDenied;
     },
 
     targetInvalid() {
@@ -911,6 +934,10 @@ export default {
       }
     },
 
+    appliedRef() {
+      this.loadNodeImages();
+    },
+
     // The options are part of the object the cluster is asked about: ask again when they change
     rollout: {
       deep: true,
@@ -926,6 +953,8 @@ export default {
     // The options of the cluster's Release are the starting point, once per Release (not at every refresh)
     release(neu) {
       const key = neu ? `${ neu.metadata?.name }/${ neu.metadata?.generation }` : '';
+
+      this.loadNodeImages();
 
       if (neu && key !== this.rolloutFrom && !this.showRollout) {
         this.rolloutFrom = key;
@@ -1954,8 +1983,9 @@ export default {
       try {
         await this.writeRelease(true);
       } catch (e) {
-        result = errorText(e);
-        if (httpStatus(e) === 403) {
+        // The webhook's refusal is HTTP 403 too: it is the cluster's answer, not a missing right (0.7.9)
+        result = refusalReason(errorText(e));
+        if (isMissingRight(httpStatus(e), errorText(e))) {
           this.releaseDenied = rightText(RELEASE_API, this.release ? 'patch' : 'create');
         }
       }
@@ -1977,7 +2007,79 @@ export default {
         this.targetKey = '';
         await this.loadWorkload();
       } catch (e) {
-        this.actionError = this.t('elemental3.release.upgradeFailed', { error: errorText(e) }, true);
+        this.actionError = this.t('elemental3.release.upgradeFailed', { error: refusalReason(errorText(e)) }, true);
+      }
+      this.busy = '';
+    },
+
+    /**
+     * A cluster created from a node image has no Release: the Lifecycle Manager has nothing to report and the
+     * page shows the release as unknown. One Release naming what the cluster was created from records it. With
+     * Lifecycle Manager 0.3.1-e3p.10 no node is visited for that; an older one visits every node once (cordon,
+     * pull of the OS image, no reboot), which the text beside the button says.
+     */
+    async recordInstalled() {
+      if (this.busy || !this.canRecordInstalled) {
+        return;
+      }
+      this.busy = 'record';
+      this.actionError = '';
+      try {
+        const obj = buildRelease(this.name, this.createdFrom);
+
+        this.release = await this.workload('post', this.releasePath(obj), obj);
+        await this.loadWorkload();
+      } catch (e) {
+        this.actionError = this.t('elemental3.release.upgradeFailed', { error: refusalReason(errorText(e)) }, true);
+      }
+      this.busy = '';
+    },
+
+    /** The Harvester the cluster's machines are on, as the create form recorded it; '' when not known */
+    harvesterId() {
+      const harvesters = (this.mgmtClusters || []).filter((c) => c.status?.provider === 'harvester').map((c) => c.id);
+      const recorded = this.cluster?.metadata?.annotations?.[HARVESTER_CLUSTER_ANNOTATION];
+
+      return harvesters.includes(recorded) ? recorded : (harvesters.length === 1 ? harvesters[0] : '');
+    },
+
+    /** Reads the disk images of the cluster's Harvester once per applied release (for nodeImage) */
+    async loadNodeImages() {
+      const key = this.appliedRef ? `${ this.appliedRef.registry }:${ this.appliedRef.version }` : '';
+      const id = this.harvesterId();
+
+      if (!key || !id || key === this.harvesterImagesFor) {
+        return;
+      }
+      this.harvesterImagesFor = key;
+      try {
+        this.harvesterImages = (await this.request('get', `${ harvesterBase(id) }/harvesterhci.io.virtualmachineimages`))?.data || [];
+      } catch (e) {
+        this.harvesterImages = null;
+      }
+    },
+
+    /**
+     * New machines start at the cluster's release: the image name inside the existing worker machine template is
+     * replaced by the node image of the applied release. One JSON patch per template, each with a test of the
+     * value that was read. No machine is replaced by this; the control plane template is not touched.
+     */
+    async useNodeImage() {
+      const plan = this.nodeImage;
+
+      if (this.busy || plan.state !== 'ready') {
+        return;
+      }
+      this.busy = 'nodeImage';
+      this.actionError = '';
+      try {
+        for (const e of plan.edits.filter((x) => x.state === 'stale' && !!x.patch)) {
+          await this.mgmt('patch', objectPath(API.infraMachine, this.namespace, e.templateName), e.patch, 'application/json-patch+json');
+        }
+        this.nodeImageDone = `${ plan.release } · ${ plan.image.name }`;
+        await this.load();
+      } catch (e) {
+        this.actionError = this.t('elemental3.nodeImage.failed', { error: errorText(e) }, true);
       }
       this.busy = '';
     },
@@ -2531,6 +2633,67 @@ export default {
           :label="t('elemental3.release.pickedStale', { version: picked.version, source: picked.catalogSource || picked.registry, registry: picked.registry })"
         />
 
+        <div
+          v-if="canRecordInstalled"
+          class="mb-10"
+          data-testid="elemental3-record-installed"
+        >
+          {{ t('elemental3.release.recordInstalled.text', { version: createdFrom.version }) }}
+          <button
+            type="button"
+            class="btn btn-sm role-secondary ml-5"
+            :disabled="!!busy"
+            data-testid="elemental3-record-installed-button"
+            @click="recordInstalled"
+          >
+            {{ t('elemental3.release.recordInstalled.button', { version: createdFrom.version }) }}
+          </button>
+          <div class="text-muted e3-small">
+            {{ t('elemental3.release.recordInstalled.note') }}
+          </div>
+        </div>
+        <div
+          v-if="nodeImage.state !== 'none' || nodeImageDone"
+          class="mb-10"
+          data-testid="elemental3-node-image"
+          :data-state="nodeImage.state"
+        >
+          <Banner
+            v-if="nodeImage.state === 'ready'"
+            color="warning"
+            :label="t('elemental3.nodeImage.ready', { release: nodeImage.release, image: nodeImage.image.name, templates: nodeImage.edits.filter((e) => e.state === 'stale').map((e) => `${ e.templateName } (${ e.from })`).join(', ') })"
+          />
+          <button
+            v-if="nodeImage.state === 'ready'"
+            type="button"
+            class="btn btn-sm role-primary"
+            :disabled="!!busy"
+            data-testid="elemental3-node-image-use"
+            @click="useNodeImage"
+          >
+            {{ t('elemental3.nodeImage.use', { release: nodeImage.release }) }}
+          </button>
+          <Banner
+            v-if="nodeImage.state === 'noImage'"
+            color="info"
+            data-testid="elemental3-node-image-none"
+            :label="t('elemental3.nodeImage.noImage', { release: nodeImage.release })"
+          />
+          <div
+            v-if="nodeImageDone && nodeImage.state !== 'ready'"
+            class="text-success e3-small"
+            data-testid="elemental3-node-image-done"
+          >
+            {{ t('elemental3.nodeImage.done', { what: nodeImageDone }) }}
+          </div>
+          <div
+            v-if="nodeImage.edits.some((e) => e.state === 'off')"
+            class="text-muted e3-small"
+            data-testid="elemental3-node-image-control-plane"
+          >
+            {{ t('elemental3.nodeImage.controlPlane', { templates: nodeImage.edits.filter((e) => e.state === 'off').map((e) => `${ e.templateName } (${ e.from })`).join(', ') }) }}
+          </div>
+        </div>
         <div
           v-if="rancherReady && !releaseDenied && !upgradeRunning"
           class="mb-10"

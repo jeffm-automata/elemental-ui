@@ -1,5 +1,5 @@
 import {
-  DEFAULT_ROLLOUT, RETRY_ANNOTATION, appliedVersion, buildRelease, clusterPreflight, compareVersions, maxControlPlaneConcurrency, nodeFacts, releaseProgress, retryPatch, rolloutOf, rolloutProblems, rolloutSpec, upgradeFailure, offeredReleases, parseManifestRef, parseVersion, pickedText, preflight, preflightPassed, planPendingNodes, runningByPool, runningKubernetes, selects,
+  DEFAULT_ROLLOUT, RETRY_ANNOTATION, isMissingRight, isWebhookRefusal, refusalReason, targetFor, appliedVersion, buildRelease, clusterPreflight, compareVersions, maxControlPlaneConcurrency, nodeFacts, releaseProgress, retryPatch, rolloutOf, rolloutProblems, rolloutSpec, upgradeFailure, offeredReleases, parseManifestRef, parseVersion, pickedText, preflight, preflightPassed, planPendingNodes, runningByPool, runningKubernetes, selects,
   upgradePhases, upgradeReadiness, upgradeState
 } from '../release';
 import webhookOrder from './webhook-order.json';
@@ -870,5 +870,59 @@ describe('upgradeFailure (J-UPGRADE-06)', () => {
 
   it('asks for a retry with one annotation and nothing else', () => {
     expect(retryPatch(new Date('2026-12-07T05:00:00.123Z'))).toStrictEqual({ metadata: { annotations: { 'lifecycle.suse.com/retry-requested': '2026-12-07T05:00:00Z' } } });
+  });
+});
+
+// 0.7.9 (C3b): what the lab found with 0.7.7 (reports/L2.md, findings 1 and 2).
+describe('a webhook refusal is not a missing right (L2 finding 1)', () => {
+  const refusal = 'admission webhook "vrelease-v1alpha1.kb.io" denied the request: release 1.37.2-30.1-e3p.9 is not a valid upgrade for this cluster: release 1.37.2-30.1-e3p.9 is withdrawn by its publisher and can not be applied: Defective: a refused chart value is never reported';
+  const rbac = 'releases.lifecycle.suse.com is forbidden: User "u-abcde" cannot create resource "releases" in API group "lifecycle.suse.com" in the namespace "elemental-system"';
+
+  it('tells the two HTTP 403 answers apart by their text', () => {
+    expect(isWebhookRefusal(refusal)).toBe(true);
+    expect(isWebhookRefusal(rbac)).toBe(false);
+    expect(isMissingRight(403, refusal)).toBe(false);
+    expect(isMissingRight(403, rbac)).toBe(true);
+    expect(isMissingRight(403, '')).toBe(true);
+    expect(isMissingRight(400, rbac)).toBe(false);
+  });
+
+  it('shows the webhook\'s reason without the API server\'s preamble, and any other text as it is', () => {
+    expect(refusalReason(refusal)).toBe('release 1.37.2-30.1-e3p.9 is not a valid upgrade for this cluster: release 1.37.2-30.1-e3p.9 is withdrawn by its publisher and can not be applied: Defective: a refused chart value is never reported');
+    expect(refusalReason(rbac)).toBe(rbac);
+    expect(refusalReason('')).toBe('');
+    expect(refusalReason('admission webhook "x" denied the request: ')).toBe('admission webhook "x" denied the request: ');
+  });
+});
+
+describe('targetFor: a typed bare version (L2 finding 2)', () => {
+  const cat = (version: string, registry = '192.0.2.5:5000/e3p/rke2-manifest', extra: any = {}) => ({
+    registry, version, source: 'catalog' as const, ...extra
+  });
+
+  it('takes the repository of the cluster\'s Release, else the one the cluster was created from', () => {
+    expect(targetFor('1.37.2-32.1-e3p.2', 'reg/a/rke2-manifest', 'reg/b/rke2-manifest', [])).toStrictEqual({ registry: 'reg/a/rke2-manifest', version: '1.37.2-32.1-e3p.2' });
+    expect(targetFor('1.37.2-32.1-e3p.2', '', 'reg/b/rke2-manifest', [])).toStrictEqual({ registry: 'reg/b/rke2-manifest', version: '1.37.2-32.1-e3p.2' });
+  });
+
+  it('on a cluster with no Release and no recorded origin takes the catalog entry of that version, withdrawn or not, so that the withdrawn check is reached', () => {
+    const known = [cat('1.37.2-32.1-e3p.2'), cat('1.37.2-30.1-e3p.9', '192.0.2.5:5000/e3p/rke2-manifest', { withdrawn: true, withdrawnReason: 'Defective' }), cat('2.0.0', 'reg/other/solution-manifest')];
+
+    expect(targetFor('1.37.2-30.1-e3p.9', '', '', known)).toStrictEqual({ registry: '192.0.2.5:5000/e3p/rke2-manifest', version: '1.37.2-30.1-e3p.9' });
+  });
+
+  it('takes the one repository every known release shares for a version the catalog does not list', () => {
+    expect(targetFor('9.9.9', '', '', [cat('1.0.0'), cat('1.1.0', 'oci://192.0.2.5:5000/e3p/rke2-manifest/')])).toStrictEqual({ registry: '192.0.2.5:5000/e3p/rke2-manifest', version: '9.9.9' });
+  });
+
+  it('asks for the whole reference when the repository cannot be decided', () => {
+    expect(targetFor('9.9.9', '', '', [cat('1.0.0'), cat('2.0.0', 'reg/other/solution-manifest')])).toBeNull();
+    expect(targetFor('1.0.0', '', '', [cat('1.0.0'), cat('1.0.0', 'reg/mirror/rke2-manifest')])).toBeNull();
+    expect(targetFor('1.0.0', '', '', [])).toBeNull();
+    expect(targetFor('  ', 'reg/a', '', [])).toBeNull();
+  });
+
+  it('takes a whole reference as it is, whatever is known', () => {
+    expect(targetFor('reg/x/rke2-manifest:1.2.3', 'reg/a/rke2-manifest', '', [])).toStrictEqual({ registry: 'reg/x/rke2-manifest', version: '1.2.3' });
   });
 });

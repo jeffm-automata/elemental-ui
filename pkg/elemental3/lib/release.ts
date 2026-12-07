@@ -516,6 +516,58 @@ export function buildRelease(clusterName: string, target: ReleaseRef, existing?:
   };
 }
 
+/**
+ * An admission webhook that refuses an object answers HTTP 403, as the API server does for a missing right. The
+ * two are told apart by the text: 'admission webhook "<name>" denied the request: <reason>'. (L2 finding 1: the
+ * page read the Lifecycle Manager's refusal of a dry run as "missing right: create releases".)
+ */
+const WEBHOOK_DENIAL = /admission webhook "[^"]*" denied the request:?\s*/;
+
+export function isWebhookRefusal(message: string): boolean {
+  return WEBHOOK_DENIAL.test(`${ message || '' }`);
+}
+
+/** The webhook's own reason, without the API server's preamble; any other text unchanged. */
+export function refusalReason(message: string): string {
+  const text = `${ message || '' }`;
+  const m = WEBHOOK_DENIAL.exec(text);
+
+  return m ? text.slice(m.index + m[0].length).trim() || text : text;
+}
+
+/** HTTP 403 that really is a missing right: not a webhook's refusal. */
+export function isMissingRight(status: number, message: string): boolean {
+  return status === 403 && !isWebhookRefusal(message);
+}
+
+/**
+ * The target the picker's text names. A whole manifest reference is taken as it is. A bare version takes the
+ * repository of the cluster's Release, else the one the cluster was created from; and where neither is known
+ * (a cluster with no Release whose origin is not recorded: L2 finding 2), the repository of the catalog entry
+ * with that version when the known releases agree on one, or the one repository every known release shares.
+ * null when the repository cannot be decided: the page then asks for the whole reference.
+ */
+export function targetFor(text: string, releaseRegistry: string, currentRegistry: string, known: ReleaseOption[]): ReleaseRef | null {
+  const key = `${ text || '' }`.trim();
+
+  if (!key) {
+    return null;
+  }
+  const full = parseManifestRef(key);
+
+  if (full && key.includes('/')) {
+    return full;
+  }
+  const one = (list: ReleaseOption[]) => {
+    const repos = [...new Set(list.map((k) => `${ k.registry || '' }`.replace(/^oci:\/\//, '').replace(/\/+$/, '')).filter((r) => !!r))];
+
+    return repos.length === 1 ? repos[0] : '';
+  };
+  const registry = releaseRegistry || currentRegistry || one((known || []).filter((k) => k.version === key)) || one(known || []);
+
+  return registry ? { registry, version: key } : null;
+}
+
 /** Annotation that asks the Lifecycle Manager (0.3.1-e3p.9 and later) to retry node upgrades it gave up */
 export const RETRY_ANNOTATION = 'lifecycle.suse.com/retry-requested';
 
