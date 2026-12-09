@@ -20,7 +20,7 @@ import {
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
 import { nodeImagePlan } from '../lib/nodeimage';
-import { credentialState, identityKubeconfig, identityToken, renewPatch } from '../lib/credential';
+import { credentialState, recordTokenPatch, recordedToken, renewedIdentity } from '../lib/credential';
 import {
   CATALOG_PATH, catalogLabel, componentText, currentLineage, knownReleases, notOfferedGroups, pickedRelease, withdrawnReason
 } from '../lib/catalog';
@@ -90,6 +90,7 @@ export default {
       // The provider's credential: null until read (lib/credential.ts)
       credential:         null,
       credentialFor:      '',
+      credentialNote:     '',
       cluster:            null,
       notFound:           false,
       loadError:          '',
@@ -1136,8 +1137,8 @@ export default {
     },
 
     /**
-     * When does the credential of the Harvester provider expire? Read from the identity Secret (the token's name
-     * only) and from Rancher's token object. Once per identity Secret and resource version; never fails the page.
+     * When does the credential of the Harvester provider expire? The HarvesterCluster names the token; Rancher
+     * says when it expires. The Secret itself is not read: a tenant may not. Never fails the page.
      */
     async loadCredential() {
       const ref = this.infra?.spec?.identitySecret;
@@ -1145,22 +1146,15 @@ export default {
       if (!ref?.name) {
         return;
       }
-      const ns = ref.namespace || this.namespace;
-      let token = null;
+      const token = recordedToken(this.infra);
+      const key = `${ ref.name }/${ token?.name || '' }`;
+
+      if (key === this.credentialFor && this.credential && this.credential.state !== 'unknown') {
+        return;
+      }
+      this.credentialFor = key;
       let tokenObject = null;
 
-      try {
-        const secret = await this.mgmt('get', objectPath(API.secret, ns, ref.name));
-        const key = `${ ref.name }/${ secret?.metadata?.resourceVersion }`;
-
-        if (key === this.credentialFor && this.credential?.state !== 'unknown') {
-          return;
-        }
-        this.credentialFor = key;
-        token = identityToken(identityKubeconfig(secret));
-      } catch (e) {
-        token = null;
-      }
       if (token?.name) {
         try {
           tokenObject = await this.request('get', `/v3/tokens/${ token.name }`);
@@ -1172,8 +1166,9 @@ export default {
     },
 
     /**
-     * Renew the credential: a new kubeconfig of the logged-in user for the cluster's Harvester (the call the create
-     * form makes) replaces the one in the identity Secret. One patch; the provider reads the Secret at its next look.
+     * Renew the credential with the rights a tenant has on Secrets (create and delete, nothing else): a new
+     * kubeconfig of the logged-in user is made first (so that nothing is deleted when that fails), the identity
+     * Secret is deleted and created again with it, and the new token's name is recorded on the HarvesterCluster.
      */
     async renewCredential() {
       const ref = this.infra?.spec?.identitySecret;
@@ -1182,8 +1177,12 @@ export default {
       if (this.busy || !ref?.name) {
         return;
       }
+      const ns = ref.namespace || this.namespace;
+      const path = objectPath(API.secret, ns, ref.name);
+
       this.busy = 'credential';
       this.actionError = '';
+      this.credentialNote = '';
       try {
         if (!harvester) {
           throw new Error(this.t('elemental3.credential.noHarvester'));
@@ -1193,7 +1192,39 @@ export default {
         if (!kubeconfig) {
           throw new Error('empty kubeconfig');
         }
-        await this.mgmt('patch', objectPath(API.secret, ref.namespace || this.namespace, ref.name), renewPatch(kubeconfig), 'application/merge-patch+json');
+        try {
+          await this.mgmt('delete', path);
+        } catch (e) {
+          if (httpStatus(e) !== 404) {
+            throw e;
+          }
+        }
+        const secret = renewedIdentity(ref.name, ns, kubeconfig, this.cluster, { [CLUSTER_NAME_LABEL]: this.name });
+        let created = false;
+        let last = null;
+
+        // The old Secret may still be going: try for a few seconds
+        for (let i = 0; i < 10 && !created; i++) {
+          try {
+            await this.mgmt('post', collectionPath(API.secret, ns), secret);
+            created = true;
+          } catch (e) {
+            last = e;
+            if (httpStatus(e) !== 409) {
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+          }
+        }
+        if (!created) {
+          // The cluster has no credential now: say exactly that, and that the same click tries again
+          throw new Error(this.t('elemental3.credential.createFailed', { error: errorText(last) }, true));
+        }
+        try {
+          this.infra = await this.mgmt('patch', objectPath(API.infraCluster, this.namespace, this.infra.metadata.name), recordTokenPatch(kubeconfig), 'application/merge-patch+json');
+        } catch (e) {
+          this.credentialNote = this.t('elemental3.credential.notRecorded', { error: errorText(e) }, true);
+        }
         this.credentialFor = '';
         await this.loadCredential();
       } catch (e) {
@@ -2503,12 +2534,17 @@ export default {
       >
         {{ t(`elemental3.credential.${ credential.state }${ credential.state === 'unknown' ? `.${ credential.unknownBecause }` : '' }`, { time: short(credential.expiresAt), days: credential.daysLeft, token: credential.tokenName }, true) }}
         <a
-          v-if="credential.state !== 'unknown' || credential.unknownBecause === 'token'"
           href="#"
           data-testid="elemental3-credential-renew"
           @click.prevent="renewCredential"
         >{{ t('elemental3.credential.renew') }}</a>
       </div>
+      <Banner
+        v-if="credentialNote"
+        color="warning"
+        data-testid="elemental3-credential-note"
+        :label="credentialNote"
+      />
       <Banner
         v-if="cluster.metadata.deletionTimestamp"
         color="warning"

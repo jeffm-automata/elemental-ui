@@ -316,3 +316,18 @@ alone was treated as unverified and no origin was recorded.
   user name and password are kept in a Secret owned by the Cluster.
 - **Credential of the Harvester provider** (cluster page): when its Rancher token expires, a warning 14 days before,
   and "Renew the credential" (a new kubeconfig of the logged-in user replaces the one in the identity Secret).
+
+## After the first run of the deploy extras (0.7.14)
+
+- **SELinux.** The Harvester cloud provider gets its credential from a Secret of the new cluster (chart value
+  `cloudConfig.secretName`) instead of the host file an ordinary container may not read; the CSI controllers run with
+  `podSecurityContext.seLinuxOptions.type: spc_t`, the value the chart documents for guest clusters with SELinux
+  enforcing. The host file stays for the CSI node pods, which are privileged.
+- **Registry mirror.** The form writes the whole `registries.yaml` itself (a Secret of the cluster) to
+  `/var/lib/elemental/kubernetes/registries.yaml`, from where an Elemental node image installs it, and to
+  `/etc/rancher/rke2/registries.yaml`. The bootstrap provider's `privateRegistriesConfig` is not used: the node image
+  overwrote what it wrote. "Registries to keep reaching directly" names registries of the node image's own file that
+  must survive.
+- **Credential.** A tenant may create and delete Secrets on the management cluster but not read or patch them. The
+  token's name is written on the HarvesterCluster (`elemental.suse.com/identity-token`) and its expiry is read from
+  Rancher; "Renew the credential" deletes the identity Secret and creates it again.

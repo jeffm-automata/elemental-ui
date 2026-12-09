@@ -4,14 +4,22 @@
  * The create form writes it as the identity Secret of the cluster: a kubeconfig of the user who created the
  * cluster, for the Harvester cluster, reached through Rancher. Its token is a Rancher token of that user. Rancher
  * gives such a token a lifetime, the provider cannot renew it, and when it has expired Cluster API can no longer
- * create, replace or delete the machines of the cluster (the cluster itself keeps running). Nothing showed that.
+ * create, replace or delete the machines of the cluster (the cluster itself keeps running).
  *
- * What this module reads: the token's name out of the kubeconfig, and the token object Rancher keeps for it
- * (GET /v3/tokens/<name>, which a user may read for their own tokens; the secret part of the token is never
- * needed for that). What it writes: the same Secret with a new kubeconfig of the logged-in user (one patch).
+ * What a tenant may do with Secrets on the management cluster decides how this works (second lab run): CREATE and
+ * DELETE, but not get, list, update or patch. So:
+ *
+ *  - the Secret is never read. The NAME of the token (not its secret part) is written on the HarvesterCluster when
+ *    the Secret is written (annotation IDENTITY_TOKEN_ANNOTATION), and the token's expiry is read from Rancher's
+ *    token object for that name (GET /v3/tokens/<name>, which a user may read for their own tokens);
+ *  - the credential is renewed by DELETING the Secret and CREATING it again with a new kubeconfig of the logged-in
+ *    user, never by a patch. Between the two requests the provider has no credential; it retries by itself.
+ *    Then the annotation is set to the new token's name (a patch of the HarvesterCluster).
  */
 
 /** Warn this many days before the token expires. */
+import { IDENTITY_TOKEN_ANNOTATION, identityTokenName } from './objects';
+
 export const EXPIRY_WARNING_DAYS = 14;
 
 export interface IdentityToken {
@@ -27,34 +35,30 @@ export interface IdentityToken {
 export function identityToken(kubeconfig: string): IdentityToken {
   const text = `${ kubeconfig || '' }`;
   const server = (/^\s*server:\s*["']?([^\s"']+)/m.exec(text) || [])[1] || '';
-  const token = (/^\s*token:\s*["']?([^\s"']+)/m.exec(text) || [])[1] || '';
-  const name = /^[a-z0-9][-a-z0-9]*:[^\s]+$/i.test(token) ? token.split(':')[0] : '';
 
   return {
-    name, server, throughRancher: /\/k8s\/clusters\/[^/\s]+/.test(server)
+    name: identityTokenName(text), server, throughRancher: /\/k8s\/clusters\/[^/\s]+/.test(server)
   };
 }
 
-/** The kubeconfig out of the identity Secret as the API returns it (data is base64). '' when it has none. */
-export function identityKubeconfig(secret: any, decode: (b64: string) => string = (b) => atob(b)): string {
-  const data = secret?.data?.kubeconfig;
+/**
+ * The token of a cluster's identity as the HarvesterCluster names it. null: the object says nothing (a cluster
+ * created before 0.7.14, by the harness, or from Git), so the expiry is not known until the credential is renewed here.
+ */
+export function recordedToken(infraCluster: any): IdentityToken | null {
+  const name = `${ infraCluster?.metadata?.annotations?.[IDENTITY_TOKEN_ANNOTATION] || '' }`.trim();
 
-  if (!data) {
-    return `${ secret?.stringData?.kubeconfig || '' }`;
-  }
-  try {
-    return decode(data);
-  } catch (e) {
-    return '';
-  }
+  return name ? {
+    name, server: '', throughRancher: true
+  } : null;
 }
 
 export type CredentialState = 'valid' | 'expiring' | 'expired' | 'noExpiry' | 'unknown';
 
 export interface Credential {
   state: CredentialState;
-  /** Why the state is unknown: 'secret' (the Secret cannot be read), 'notRancher' (no Rancher token in it), 'token' (Rancher does not show the token: not this user's, or deleted) */
-  unknownBecause?: 'secret' | 'notRancher' | 'token';
+  /** Why the state is unknown: 'notRecorded' (the HarvesterCluster does not name the token), 'token' (Rancher does not show the token: not this user's, or deleted) */
+  unknownBecause?: 'notRecorded' | 'token';
   tokenName: string;
   expiresAt: string;
   /** Whole days left; negative when expired; null when not known or without expiry */
@@ -70,14 +74,9 @@ export function credentialState(token: IdentityToken | null, tokenObject: any, n
     tokenName: token?.name || '', expiresAt: '', daysLeft: null
   };
 
-  if (!token) {
+  if (!token || !token.name) {
     return {
-      ...base, state: 'unknown', unknownBecause: 'secret'
-    };
-  }
-  if (!token.name) {
-    return {
-      ...base, state: 'unknown', unknownBecause: 'notRancher'
+      ...base, state: 'unknown', unknownBecause: 'notRecorded'
     };
   }
   if (!tokenObject) {
@@ -99,7 +98,27 @@ export function credentialState(token: IdentityToken | null, tokenObject: any, n
   };
 }
 
-/** The merge patch that replaces the kubeconfig of the identity Secret. */
-export function renewPatch(kubeconfig: string): any {
-  return { stringData: { kubeconfig } };
+/**
+ * The identity Secret with a new kubeconfig, to CREATE after the old one was deleted. Owned by the Cluster, as the
+ * create form writes it, so that it is deleted with the cluster.
+ */
+export function renewedIdentity(name: string, namespace: string, kubeconfig: string, cluster: any, labels: Record<string, string> = {}): any {
+  const owner = cluster?.metadata?.uid ? [{
+    apiVersion: cluster.apiVersion, kind: cluster.kind, name: cluster.metadata.name, uid: cluster.metadata.uid
+  }] : undefined;
+
+  return {
+    apiVersion: 'v1',
+    kind:       'Secret',
+    metadata:   {
+      name, namespace, labels, ...(owner ? { ownerReferences: owner } : {})
+    },
+    type:       'Opaque',
+    stringData: { kubeconfig },
+  };
+}
+
+/** The merge patch that records the new token's name on the HarvesterCluster. */
+export function recordTokenPatch(kubeconfig: string): any {
+  return { metadata: { annotations: { [IDENTITY_TOKEN_ANNOTATION]: identityTokenName(kubeconfig) } } };
 }

@@ -57,6 +57,7 @@ elemental3:
     registryEndpoint: 'Registry mirror must be a host, host:port or URL, for example registry.example.com:5000 or http://10.0.0.5:5000.'
     registryWithoutEndpoint: 'A user name or password for the registry mirror needs the mirror itself.'
     registryUser: 'A password for the registry mirror needs a user name.'
+    registryKeep: 'Registries to keep reaching directly: each must be a host, host:port or URL.'
   save:
     denied: 'Cannot create {kind} "{name}" in namespace {namespace}: {error}'
     kubeconfig: 'Could not create a kubeconfig for the Harvester cluster: {error}'
@@ -77,14 +78,15 @@ elemental3:
   credential:
     valid: 'Harvester credential of this cluster: valid until {time} ({days} days).'
     noExpiry: 'Harvester credential of this cluster: its token has no expiry.'
-    expiring: 'The Harvester credential of this cluster expires {time} ({days, plural, =0 {in less than a day} =1 {in 1 day} other {in # days}}). After that machines can no longer be created, replaced or deleted; the cluster itself keeps running. Renew it now: one click, nothing restarts.'
+    expiring: 'The Harvester credential of this cluster expires {time} ({days, plural, =0 {in less than a day} =1 {in 1 day} other {in # days}}). After that machines can no longer be created, replaced or deleted; the cluster itself keeps running. Renew it now: one click, nothing restarts (the credential is deleted and created again; the provider is without it for a moment).'
     expired: 'The Harvester credential of this cluster expired {time}. Machines cannot be created, replaced or deleted until it is renewed; the cluster itself keeps running.'
     unknown:
-      secret: 'Harvester credential of this cluster: its Secret cannot be read with your account, so its expiry is not known.'
-      notRancher: 'Harvester credential of this cluster: not a Rancher token (a service account or certificate); its expiry is not read here.'
+      notRecorded: 'Harvester credential of this cluster: which token it holds is not recorded on the cluster (created before extension 0.7.14, by a script, or from Git), so its expiry is not known. Renewing it records it.'
       token: 'Harvester credential of this cluster: token {token} belongs to another user or no longer exists, so its expiry is not known.'
     renew: Renew the credential
     renewFailed: 'The credential was not renewed: {error}'
+    createFailed: 'the old credential was deleted and the new one could not be created ({error}). The cluster has NO credential now; click Renew again'
+    notRecorded: 'The credential was renewed. Its token could not be recorded on the cluster (right missing: patch harvesterclusters.infrastructure.cluster.x-k8s.io; {error}), so its expiry will not be shown.'
     noHarvester: 'the Harvester cluster of this cluster is not known'
   cloudProvider:
     label: 'Load balancers and volumes from Harvester (Harvester cloud provider and CSI driver)'
@@ -95,7 +97,9 @@ elemental3:
     username: User name
     password: Password
     insecure: Do not verify the certificate of the registry mirror
-    note: 'User name and password are kept in a Secret that belongs to the cluster. The bootstrap provider writes them into /etc/rancher/rke2/registries.yaml on each machine through the machine''s bootstrap data. The release manifest itself is read by the Lifecycle Manager from the repository the Release names, not through this mirror.'
+    keep: 'Registries to keep reaching directly (optional)'
+    keepTooltip: 'Comma-separated, each as host:port or URL; start with http:// for a registry without TLS. The registry file of the cluster takes the place of the one the node image carries, so a registry the image relies on has to be named here.'
+    note: 'The registry file is kept in a Secret that belongs to the cluster (it may hold the password) and is written to each machine through its bootstrap data, to /var/lib/elemental/kubernetes/registries.yaml (from where the node image installs it) and to /etc/rancher/rke2/registries.yaml. The release manifest itself is read by the Lifecycle Manager from the repository the Release names, not through this mirror.'
   endpoint:
     loadBalancer: 'Control plane address: assigned by Harvester (a load balancer in the VM namespace, address by DHCP). The cluster page shows it after creation.'
     denied: 'Your Harvester account may not create and delete load balancers in namespace {namespace}, so the Harvester provider cannot create the one for the control plane. Ask for that right (loadbalancers.loadbalancer.harvesterhci.io: create, delete), or use a fixed address below.'

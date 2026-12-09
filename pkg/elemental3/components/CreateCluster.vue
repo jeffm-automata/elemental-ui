@@ -245,6 +245,7 @@ export default {
         controlPlaneHost:    this.t('elemental3.fields.controlPlaneHost'),
         'registry.endpoint': this.t('elemental3.registry.endpoint'),
         'registry.username': this.t('elemental3.registry.username'),
+        'registry.keep':     this.t('elemental3.registry.keep'),
       };
       const poolLabel = (field) => {
         const [pool, f] = field.split('.');
@@ -878,6 +879,15 @@ export default {
             :mode="mode"
             :label="t('elemental3.registry.insecure')"
             data-testid="elemental3-registry-insecure"
+          />
+          <LabeledInput
+            v-model:value="form.registry.keep"
+            :mode="mode"
+            class="mt-10"
+            :label="t('elemental3.registry.keep')"
+            :tooltip="t('elemental3.registry.keepTooltip')"
+            placeholder="http://192.168.0.10:5000"
+            data-testid="elemental3-registry-keep"
           />
           <p class="text-muted e3-small">
             {{ t('elemental3.registry.note') }}

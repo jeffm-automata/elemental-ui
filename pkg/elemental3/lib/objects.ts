@@ -121,6 +121,12 @@ export interface RegistryValues {
   password?: string;
   /** Do not verify the mirror's certificate */
   insecure?: boolean;
+  /**
+   * Registries that stay reachable directly, one per line or comma, each as host[:port] or URL (http:// for plain
+   * HTTP). The cluster's registry file takes the place of the one the node image carries, so an entry the image
+   * relies on (a registry that only speaks plain HTTP) has to be named here to survive.
+   */
+  keep?: string;
 }
 
 export interface BuildOptions {
@@ -133,6 +139,16 @@ export interface BuildOptions {
    * harvester). Harvester makes it for a user who may use the VM namespace: CLOUD_CONFIG_REQUEST.
    */
   cloudConfig?: string;
+}
+
+/** On the HarvesterCluster: the name of the Rancher token its identity Secret holds (0.7.14). Not a secret. */
+export const IDENTITY_TOKEN_ANNOTATION = 'elemental.suse.com/identity-token';
+
+/** Name of the Rancher token in a kubeconfig ('token: <name>:<secret>'); '' when it holds none. */
+export function identityTokenName(kubeconfig: string): string {
+  const token = (/^\s*token:\s*["']?([^\s"']+)/m.exec(`${ kubeconfig || '' }`) || [])[1] || '';
+
+  return /^[a-z0-9][-a-z0-9]*:[^\s]+$/i.test(token) ? token.split(':')[0] : '';
 }
 
 /** Where RKE2's Harvester charts look for their credential on a node (the path Rancher's provisioning writes too). */
@@ -187,27 +203,58 @@ export function registryEndpoint(value: string): { url: string; host: string } |
   return { url: `${ m[1] || 'https' }://${ m[2] }${ (m[5] || '').replace(/\/+$/, '') }`, host: m[2] };
 }
 
+/** Where an Elemental node image keeps the registry file that its first-boot script installs for RKE2. */
+export const ELEMENTAL_REGISTRIES_PATH = '/var/lib/elemental/kubernetes/registries.yaml';
+/** Where RKE2 reads it. */
+export const RKE2_REGISTRIES_PATH = '/etc/rancher/rke2/registries.yaml';
+
+/** The entries of RegistryValues.keep: [{ url, host }], invalid ones left out. */
+export function keptRegistries(keep: string | undefined): { url: string; host: string }[] {
+  return `${ keep || '' }`.split(/[\n,]/).map((x) => registryEndpoint(x)).filter((x): x is { url: string; host: string } => !!x)
+    .filter((x, i, all) => all.findIndex((y) => y.host === x.host) === i);
+}
+
+const yq = (s: string) => JSON.stringify(`${ s }`);
+
 /**
- * RKE2's registry configuration for a mirror: every registry ("*") is pulled through the mirror, with the
- * credentials of the Secret and, when asked, without verifying its certificate. The bootstrap provider reads the
- * Secret on the management cluster and writes /etc/rancher/rke2/registries.yaml into each machine's bootstrap data.
+ * The registries.yaml of the cluster's nodes, as text: every registry ("*") is pulled through the mirror, with
+ * its credentials and, when asked, without verifying its certificate; each kept registry is reached directly.
+ * null: no mirror.
+ *
+ * It is written whole, by this form, to the two places a node looks (registryFiles). The bootstrap provider's own
+ * registry setting is NOT used: an Elemental node image installs its own registry file over what the provider
+ * wrote (first lab run: the mirror never reached a node), and the provider fails on "do not verify" without a
+ * certificate Secret.
  */
-export function privateRegistries(r: RegistryValues | undefined, authSecret: string, namespace: string): any | null {
+export function registriesYaml(r: RegistryValues | undefined): string | null {
   const ep = r?.endpoint ? registryEndpoint(r.endpoint) : null;
 
   if (!ep) {
     return null;
   }
-  const config: any = {};
+  const lines = ['mirrors:', '  "*":', '    endpoint:', `      - ${ yq(ep.url) }`];
 
-  if (r?.username) {
-    config.authSecret = { name: authSecret, namespace };
-  }
-  if (r?.insecure) {
-    config.tls = { insecureSkipVerify: true };
+  keptRegistries(r?.keep).filter((k) => k.host !== ep.host).forEach((k) => {
+    lines.push(`  ${ yq(k.host) }:`, '    endpoint:', `      - ${ yq(k.url) }`);
+  });
+  if (r?.username || r?.insecure) {
+    lines.push('configs:', `  ${ yq(ep.host) }:`);
+    if (r?.username) {
+      lines.push('    auth:', `      username: ${ yq(r.username) }`, `      password: ${ yq(r.password || '') }`);
+    }
+    if (r?.insecure) {
+      lines.push('    tls:', '      insecure_skip_verify: true');
+    }
   }
 
-  return { mirrors: { '*': { endpoint: [ep.url] } }, ...(Object.keys(config).length ? { configs: { [ep.host]: config } } : {}) };
+  return `${ lines.join('\n') }\n`;
+}
+
+/** The two file entries that put the registry file on a machine, from the cluster's registry Secret. */
+export function registryFiles(secretName: string): any[] {
+  return [ELEMENTAL_REGISTRIES_PATH, RKE2_REGISTRIES_PATH].map((path) => ({
+    path, permissions: '0600', owner: 'root:root', contentFrom: { secret: { name: secretName, key: 'registries.yaml' } }
+  }));
 }
 
 export interface WizardObject {
@@ -238,7 +285,7 @@ export function defaultValues(): WizardValues {
     autoReplace:       true,
     cloudProvider:     'none',
     registry:          {
-      endpoint: '', username: '', password: '', insecure: false
+      endpoint: '', username: '', password: '', insecure: false, keep: ''
     },
   };
 }
@@ -252,7 +299,7 @@ export function names(clusterName: string) {
     workers:        `${ clusterName }-md-0`,
     identity:       `${ clusterName }-harvester-identity`,
     cloudConfig:    `${ clusterName }-cloud-config`,
-    registryAuth:   `${ clusterName }-registry-auth`,
+    registries:     `${ clusterName }-registries`,
   };
 }
 
@@ -326,6 +373,9 @@ export function validate(v: WizardValues): { field: string; code: string; params
   }
   if (v.registry?.password && !v.registry.username) {
     out.push({ field: 'registry.username', code: 'registryUser' });
+  }
+  if (`${ v.registry?.keep || '' }`.split(/[\n,]/).some((x) => !!x.trim() && !registryEndpoint(x))) {
+    out.push({ field: 'registry.keep', code: 'registryKeep' });
   }
   (['controlPlane', 'workers'] as ('controlPlane' | 'workers')[]).forEach((pool) => {
     (['cpu', 'memory', 'disk'] as ('cpu' | 'memory' | 'disk')[]).forEach((f) => {
@@ -615,11 +665,14 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
     infraSpec.controlPlaneEndpoint = { host: v.controlPlaneHost, port: API_PORT };
   }
 
+  // The name (never the secret part) of the Rancher token in the identity: the cluster page reads the token's
+  // expiry from Rancher with it. A tenant may create and delete Secrets on the management cluster but not read them.
+  const tokenName = identityTokenName(opts.kubeconfig);
   const infraCluster = {
     apiVersion: `${ API.infraCluster.group }/${ API.infraCluster.version }`,
     kind:       API.infraCluster.kind,
     metadata:   {
-      name: n.infraCluster, namespace: ns, labels
+      name: n.infraCluster, namespace: ns, labels, ...(tokenName ? { annotations: { [IDENTITY_TOKEN_ANNOTATION]: tokenName } } : {})
     },
     spec: infraSpec,
   };
@@ -670,19 +723,26 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
     controlPlane.spec.serverConfig.cloudProviderName = 'harvester';
     controlPlane.spec.files = [
       ...(controlPlane.spec.files || []),
+      // For the CSI driver's node pods, which are privileged and read it from the host
       cloudFile,
-      // The load balancers the cloud provider makes on Harvester carry the cluster's name
+      // For the cloud provider, which is not: the same credential as a Secret of the cluster itself (RKE2 applies
+      // the manifest). Read from the host file, SELinux refuses it (container_t on container_var_lib_t).
+      {
+        path: `/var/lib/rancher/rke2/server/manifests/${ CLOUD_SECRET_NAME }.yaml`, permissions: '0600', owner: 'root:root', contentFrom: { secret: { name: n.cloudConfig, key: 'secret.yaml' } }
+      },
+      // Chart values: where the cloud provider reads its credential, the cluster's name for its load balancers, and
+      // the SELinux type of the CSI controllers
       {
         path: '/var/lib/rancher/rke2/server/manifests/elemental-harvester-cloud-provider-config.yaml', permissions: '0600', content: cloudProviderChartConfig(n.cluster)
       },
     ];
   }
 
-  // A registry mirror: the same configuration on every machine
-  const registries = privateRegistries(v.registry, n.registryAuth, ns);
+  // A registry mirror: the same file on every machine, from a Secret (it may hold the mirror's credentials)
+  const registries = registriesYaml(v.registry);
 
   if (registries) {
-    controlPlane.spec.privateRegistriesConfig = registries;
+    controlPlane.spec.files = [...(controlPlane.spec.files || []), ...registryFiles(n.registries)];
   }
 
   const workerBootstrap = {
@@ -696,8 +756,7 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
         spec: {
           gzipUserData: false,
           agentConfig:  { airGapped: true },
-          ...(cloud ? { files: [cloudFile] } : {}),
-          ...(registries ? { privateRegistriesConfig: registries } : {}),
+          ...(cloud || registries ? { files: [...(cloud ? [cloudFile] : []), ...(registries ? registryFiles(n.registries) : [])] } : {}),
         },
       },
     },
@@ -734,10 +793,10 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
     },
     // Secrets the machines' bootstrap data is made from: before the objects that refer to them
     ...(cloud ? [{
-      key: 'cloudConfig', api: API.secret, object: ownedSecret(n.cloudConfig, { 'cloud-config': opts.cloudConfig || '' })
+      key: 'cloudConfig', api: API.secret, object: ownedSecret(n.cloudConfig, { 'cloud-config': opts.cloudConfig || '', 'secret.yaml': cloudSecretManifest(opts.cloudConfig || '') })
     }] : []),
-    ...(registries?.configs && v.registry?.username ? [{
-      key: 'registryAuth', api: API.secret, object: ownedSecret(n.registryAuth, { username: v.registry.username, password: v.registry.password || '' })
+    ...(registries ? [{
+      key: 'registries', api: API.secret, object: ownedSecret(n.registries, { 'registries.yaml': registries })
     }] : []),
     {
       key: 'infraCluster', api: API.infraCluster, object: infraCluster
@@ -769,9 +828,36 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
   return out;
 }
 
+/** Name of the Secret in kube-system of the new cluster that holds the cloud provider's credential. */
+export const CLOUD_SECRET_NAME = 'elemental-harvester-cloud-config';
+
+/** The manifest of that Secret (RKE2 applies files in its manifests directory). */
+export function cloudSecretManifest(kubeconfig: string): string {
+  return [
+    'apiVersion: v1',
+    'kind: Secret',
+    'metadata:',
+    `  name: ${ CLOUD_SECRET_NAME }`,
+    '  namespace: kube-system',
+    'type: Opaque',
+    'stringData:',
+    '  cloud-config: |',
+    ...`${ kubeconfig }`.replace(/\n+$/, '').split('\n').map((l) => `    ${ l }`),
+    '',
+  ].join('\n');
+}
+
 /**
- * Values for the two charts RKE2 installs for Harvester: the name the cloud provider gives its load balancers.
- * The credential path is the charts' own default (CLOUD_CONFIG_PATH) and is stated so that it does not depend on it.
+ * Values for the two charts RKE2 installs for Harvester, chosen for nodes that run SELinux enforcing (first lab
+ * run: both were stopped by it).
+ *
+ *  - Cloud provider: its pod is an ordinary container and may not read a host file labelled like RKE2's own
+ *    (`container_t` denied `read` on `container_var_lib_t`). The chart can take the credential from a Secret
+ *    instead of the host (`cloudConfig.secretName`, which the chart gives precedence): CLOUD_SECRET_NAME.
+ *  - CSI driver: the controllers' sidecars are ordinary containers and may not write to the socket the privileged
+ *    node pods create on the host (`container_t` denied `write` on `csi.sock`, `container_var_lib_t`). The chart
+ *    has a value for exactly this, `podSecurityContext`, and says to set `seLinuxOptions.type: spc_t` on guest
+ *    clusters with SELinux enforcing (harvester/harvester#10786). It applies to that one Deployment.
  */
 export function cloudProviderChartConfig(clusterName: string): string {
   return [
@@ -782,10 +868,23 @@ export function cloudProviderChartConfig(clusterName: string): string {
     '  namespace: kube-system',
     'spec:',
     '  valuesContent: |-',
-    `    cloudConfigPath: ${ CLOUD_CONFIG_PATH }`,
+    '    cloudConfig:',
+    `      secretName: ${ CLOUD_SECRET_NAME }`,
+    '      secretKey: cloud-config',
     '    global:',
     '      cattle:',
     `        clusterName: ${ clusterName }`,
+    '---',
+    'apiVersion: helm.cattle.io/v1',
+    'kind: HelmChartConfig',
+    'metadata:',
+    '  name: harvester-csi-driver',
+    '  namespace: kube-system',
+    'spec:',
+    '  valuesContent: |-',
+    '    podSecurityContext:',
+    '      seLinuxOptions:',
+    '        type: spc_t',
     '',
   ].join('\n');
 }
