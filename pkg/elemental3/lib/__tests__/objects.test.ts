@@ -1,6 +1,7 @@
 import {
   API, IMPORT_LABEL, READ_API, accessReview, buildObjects, collectionPath, defaultValues, isIPv4, names, objectPath, rightText, validate, WizardValues,
-  poolTemplatePatch, resizedMachineTemplate, templateSize, validSize
+  poolTemplatePatch, resizedMachineTemplate, templateSize, validSize,
+  CLOUD_CONFIG_PATH, cloudConfigRequest, cloudConfigText, privateRegistries, registryEndpoint
 } from '../objects';
 
 function values(over: Partial<WizardValues> = {}): WizardValues {
@@ -428,5 +429,138 @@ describe('automatic replacement in the form', () => {
     const off = buildObjects({ ...v, autoReplace: false }, { kubeconfig: 'K' });
 
     expect(off).toStrictEqual(on.slice(0, -1));
+  });
+});
+
+// 0.7.13 (C4): load balancers and volumes from Harvester (J-DEPLOY-16), a registry mirror at create (J-DEPLOY-12)
+describe('Harvester cloud provider and CSI driver at create', () => {
+  const plain = buildObjects(values(), { kubeconfig: 'KUBECONFIG', clusterUid: 'uid-1' });
+  const objects = buildObjects(values({ cloudProvider: 'harvester' }), {
+    kubeconfig: 'KUBECONFIG', cloudConfig: 'apiVersion: v1\nkind: Config\n', clusterUid: 'uid-1'
+  });
+  const byKey = (key: string, list = objects) => list.find((o) => o.key === key)?.object;
+
+  it('is off unless asked for: the objects are exactly those of before', () => {
+    expect(defaultValues().cloudProvider).toBe('none');
+    expect(plain.map((o) => o.key)).not.toContain('cloudConfig');
+    expect(byKey('controlPlane', plain).spec.serverConfig.cloudProviderName).toBe('external');
+    expect(byKey('controlPlane', plain).spec.files).toBeUndefined();
+    expect(byKey('workerBootstrap', plain).spec.template.spec).toStrictEqual({ gzipUserData: false, agentConfig: { airGapped: true } });
+  });
+
+  it('tells RKE2 that Harvester is the cloud provider, so that RKE2 installs the provider and the CSI driver it ships', () => {
+    expect(byKey('controlPlane').spec.serverConfig.cloudProviderName).toBe('harvester');
+    // The provider's built-in controller stays off: the Harvester one sets the provider ID
+    expect(byKey('controlPlane').spec.serverConfig.disableComponents).toStrictEqual({ kubernetesComponents: ['cloudController'] });
+  });
+
+  it('gives every machine the credential as a file from a Secret that belongs to the cluster, never inline', () => {
+    const secret = byKey('cloudConfig');
+    const file = {
+      path: CLOUD_CONFIG_PATH, permissions: '0600', owner: 'root:root', contentFrom: { secret: { name: 'demo-cloud-config', key: 'cloud-config' } }
+    };
+
+    expect(secret).toMatchObject({
+      kind:     'Secret',
+      metadata: {
+        name:            'demo-cloud-config',
+        namespace:       'fleet-default',
+        ownerReferences: [{
+          kind: 'Cluster', name: 'demo', uid: 'uid-1'
+        }]
+      },
+      stringData: { 'cloud-config': 'apiVersion: v1\nkind: Config\n' }
+    });
+    expect(byKey('controlPlane').spec.files[0]).toStrictEqual(file);
+    expect(byKey('workerBootstrap').spec.template.spec.files).toStrictEqual([file]);
+    expect(JSON.stringify([byKey('controlPlane'), byKey('workerBootstrap')])).not.toContain('kind: Config');
+    // Written before the objects whose bootstrap data needs it
+    expect(objects.map((o) => o.key).indexOf('cloudConfig')).toBeLessThan(objects.map((o) => o.key).indexOf('controlPlane'));
+  });
+
+  it('names the load balancers after the cluster and states the credential path for the chart', () => {
+    const manifest = byKey('controlPlane').spec.files[1];
+
+    expect(manifest.path).toBe('/var/lib/rancher/rke2/server/manifests/elemental-harvester-cloud-provider-config.yaml');
+    expect(manifest.content).toContain('kind: HelmChartConfig');
+    expect(manifest.content).toContain('  name: harvester-cloud-provider');
+    expect(manifest.content).toContain(`    cloudConfigPath: ${ CLOUD_CONFIG_PATH }`);
+    expect(manifest.content).toContain('        clusterName: demo');
+  });
+
+  it('keeps kube-vip beside it with a fixed control plane address', () => {
+    const fixed = buildObjects(values({ cloudProvider: 'harvester', endpointMode: 'address' }), { kubeconfig: 'K', cloudConfig: 'C' });
+
+    expect(byKey('controlPlane', fixed).spec.files.map((f: any) => f.path.split('/').pop())).toStrictEqual(['elemental-kube-vip.yaml', 'cloud-provider-config', 'elemental-harvester-cloud-provider-config.yaml']);
+  });
+
+  it('asks Harvester for the credential as the user, for a service account named after the cluster in the VM namespace', () => {
+    expect(cloudConfigRequest('c-m-abc', 'demo', 'tenant')).toStrictEqual({
+      url:  '/k8s/clusters/c-m-abc/v1/harvester/kubeconfig',
+      data: {
+        clusterRoleName: 'harvesterhci.io:cloudprovider', namespace: 'tenant', serviceAccountName: 'demo'
+      },
+    });
+  });
+
+  it.each([
+    ['a JSON string', '"apiVersion: v1\\nkind: Config\\n"'],
+    ['plain text', 'apiVersion: v1\nkind: Config\n'],
+    ['an object with the text in data', { data: '"apiVersion: v1\\nkind: Config\\n"' }],
+  ])('reads the kubeconfig out of the answer when it is %s', (_what, answer) => {
+    expect(cloudConfigText(answer)).toBe('apiVersion: v1\nkind: Config');
+  });
+});
+
+describe('a registry mirror at create', () => {
+  const registry = {
+    endpoint: 'registry.example.com:5000', username: 'puller', password: 'not-a-real-password', insecure: false
+  };
+  const objects = buildObjects(values({ registry }), { kubeconfig: 'KUBECONFIG', clusterUid: 'uid-1' });
+  const byKey = (key: string, list = objects) => list.find((o) => o.key === key)?.object;
+  const wanted = {
+    mirrors: { '*': { endpoint: ['https://registry.example.com:5000'] } },
+    configs: { 'registry.example.com:5000': { authSecret: { name: 'demo-registry-auth', namespace: 'fleet-default' } } },
+  };
+
+  it('reads a host, a host with port and a URL; https unless http is said', () => {
+    expect(registryEndpoint('registry.example.com')).toStrictEqual({ url: 'https://registry.example.com', host: 'registry.example.com' });
+    expect(registryEndpoint(' http://10.0.0.5:5000/ ')).toStrictEqual({ url: 'http://10.0.0.5:5000', host: '10.0.0.5:5000' });
+    expect(registryEndpoint('https://r.example/v2/mirror')).toStrictEqual({ url: 'https://r.example/v2/mirror', host: 'r.example' });
+    expect(registryEndpoint('not a registry')).toBeNull();
+    expect(registryEndpoint('ftp://r.example')).toBeNull();
+    expect(registryEndpoint('')).toBeNull();
+  });
+
+  it('writes the same registry configuration for control plane and worker machines: every registry through the mirror', () => {
+    expect(byKey('controlPlane').spec.privateRegistriesConfig).toStrictEqual(wanted);
+    expect(byKey('workerBootstrap').spec.template.spec.privateRegistriesConfig).toStrictEqual(wanted);
+  });
+
+  it('keeps user name and password in a Secret that belongs to the cluster, written before the machines are', () => {
+    expect(byKey('registryAuth')).toMatchObject({
+      kind: 'Secret', metadata: { name: 'demo-registry-auth', ownerReferences: [{ uid: 'uid-1' }] }, stringData: { username: 'puller', password: 'not-a-real-password' }
+    });
+    expect(objects.map((o) => o.key).indexOf('registryAuth')).toBeLessThan(objects.map((o) => o.key).indexOf('controlPlane'));
+    expect(JSON.stringify(objects.filter((o) => o.key !== 'registryAuth'))).not.toContain('not-a-real-password');
+  });
+
+  it('writes no Secret and no credentials reference for a mirror without credentials; http and "do not verify" are kept', () => {
+    const open = buildObjects(values({ registry: { endpoint: 'http://10.0.0.5:5000' } }), { kubeconfig: 'K' });
+
+    expect(open.map((o) => o.key)).not.toContain('registryAuth');
+    expect(byKey('controlPlane', open).spec.privateRegistriesConfig).toStrictEqual({ mirrors: { '*': { endpoint: ['http://10.0.0.5:5000'] } } });
+    expect(privateRegistries({ endpoint: 'r.example', insecure: true }, 's', 'ns')).toStrictEqual({ mirrors: { '*': { endpoint: ['https://r.example'] } }, configs: { 'r.example': { tls: { insecureSkipVerify: true } } } });
+  });
+
+  it('changes nothing without a mirror, and refuses values that cannot work', () => {
+    const none = buildObjects(values(), { kubeconfig: 'K' });
+
+    expect(byKey('controlPlane', none).spec.privateRegistriesConfig).toBeUndefined();
+    expect(none.map((o) => o.key)).not.toContain('registryAuth');
+    expect(validate(values({ registry }))).toStrictEqual([]);
+    expect(validate(values({ registry: { endpoint: 'not a registry' } })).map((e) => e.code)).toStrictEqual(['registryEndpoint']);
+    expect(validate(values({ registry: { endpoint: '', username: 'u' } })).map((e) => e.code)).toStrictEqual(['registryWithoutEndpoint']);
+    expect(validate(values({ registry: { endpoint: 'r.example', password: 'p' } })).map((e) => e.code)).toStrictEqual(['registryUser']);
   });
 });

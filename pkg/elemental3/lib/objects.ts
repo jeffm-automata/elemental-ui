@@ -102,6 +102,25 @@ export interface WizardValues {
   autoReplace?: boolean;
   /** Minutes a worker node may be not ready before its machine is replaced */
   autoReplaceMinutes?: number;
+  /**
+   * Load balancer Services and volumes from Harvester (0.7.13, J-DEPLOY-16). `harvester`: RKE2 is told that its
+   * cloud provider is Harvester and then installs the Harvester cloud provider and the Harvester CSI driver that
+   * it ships; every node gets the credential they use (BuildOptions.cloudConfig). `none` (default until the lab has
+   * shown it): as before, no cloud provider in the cluster.
+   */
+  cloudProvider?: 'none' | 'harvester';
+  /** Pull every image through a registry mirror (0.7.13, J-DEPLOY-12). Left out or without `endpoint`: no mirror. */
+  registry?: RegistryValues;
+}
+
+export interface RegistryValues {
+  /** The mirror, as a URL or host[:port]; https unless it says http:// */
+  endpoint: string;
+  /** Empty: no credentials */
+  username?: string;
+  password?: string;
+  /** Do not verify the mirror's certificate */
+  insecure?: boolean;
 }
 
 export interface BuildOptions {
@@ -109,6 +128,81 @@ export interface BuildOptions {
   kubeconfig: string;
   /** UID of the created Cluster: makes the identity Secret an owned object so it is deleted with the cluster */
   clusterUid?: string;
+  /**
+   * Kubeconfig of the Harvester service account the cloud provider and the CSI driver use (cloudProvider
+   * harvester). Harvester makes it for a user who may use the VM namespace: CLOUD_CONFIG_REQUEST.
+   */
+  cloudConfig?: string;
+}
+
+/** Where RKE2's Harvester charts look for their credential on a node (the path Rancher's provisioning writes too). */
+export const CLOUD_CONFIG_PATH = '/var/lib/rancher/rke2/etc/config-files/cloud-provider-config';
+/** Role Harvester binds the cloud provider's service account to, in the VM namespace. */
+export const CLOUD_PROVIDER_ROLE = 'harvesterhci.io:cloudprovider';
+
+/**
+ * The request that makes the cloud provider's credential, sent to the Harvester cluster through Rancher as the
+ * logged-in user: Harvester creates a service account named after the cluster in the VM namespace, binds it to
+ * CLOUD_PROVIDER_ROLE there (and to the CSI driver's role), and answers with its kubeconfig. No administrator is
+ * involved; it is the call Rancher's own cluster form makes for the Harvester cloud provider.
+ */
+export function cloudConfigRequest(harvesterClusterId: string, clusterName: string, vmNamespace: string): { url: string; data: any } {
+  return {
+    url:  `/k8s/clusters/${ harvesterClusterId }/v1/harvester/kubeconfig`,
+    data: {
+      clusterRoleName: CLOUD_PROVIDER_ROLE, namespace: vmNamespace, serviceAccountName: clusterName
+    },
+  };
+}
+
+/** The answer of cloudConfigRequest is the kubeconfig as a JSON string (sometimes with escaped newlines). */
+export function cloudConfigText(answer: any): string {
+  let text = typeof answer === 'string' ? answer : `${ answer?.data ?? '' }`;
+
+  text = text.trim();
+  if (text.startsWith('"') && text.endsWith('"')) {
+    try {
+      text = JSON.parse(text);
+    } catch (e) {
+      text = text.slice(1, -1);
+    }
+  }
+
+  return text.replace(/\\n/g, '\n').trim();
+}
+
+/** Scheme and host of the mirror: 'registry.example:5000' -> { url: 'https://registry.example:5000', host: 'registry.example:5000' }. null: not usable. */
+export function registryEndpoint(value: string): { url: string; host: string } | null {
+  const m = /^(?:(https?):\/\/)?([a-z0-9]([-a-z0-9.]*[a-z0-9])?(:\d{1,5})?)(\/[^\s]*)?$/i.exec(`${ value || '' }`.trim());
+
+  if (!m) {
+    return null;
+  }
+
+  return { url: `${ m[1] || 'https' }://${ m[2] }${ (m[5] || '').replace(/\/+$/, '') }`, host: m[2] };
+}
+
+/**
+ * RKE2's registry configuration for a mirror: every registry ("*") is pulled through the mirror, with the
+ * credentials of the Secret and, when asked, without verifying its certificate. The bootstrap provider reads the
+ * Secret on the management cluster and writes /etc/rancher/rke2/registries.yaml into each machine's bootstrap data.
+ */
+export function privateRegistries(r: RegistryValues | undefined, authSecret: string, namespace: string): any | null {
+  const ep = r?.endpoint ? registryEndpoint(r.endpoint) : null;
+
+  if (!ep) {
+    return null;
+  }
+  const config: any = {};
+
+  if (r?.username) {
+    config.authSecret = { name: authSecret, namespace };
+  }
+  if (r?.insecure) {
+    config.tls = { insecureSkipVerify: true };
+  }
+
+  return { mirrors: { '*': { endpoint: [ep.url] } }, ...(Object.keys(config).length ? { configs: { [ep.host]: config } } : {}) };
 }
 
 export interface WizardObject {
@@ -137,6 +231,10 @@ export function defaultValues(): WizardValues {
     controlPlane:      { ...DEFAULT_POOL },
     workers:           { ...DEFAULT_POOL, count: 0 },
     autoReplace:       true,
+    cloudProvider:     'none',
+    registry:          {
+      endpoint: '', username: '', password: '', insecure: false
+    },
   };
 }
 
@@ -148,6 +246,8 @@ export function names(clusterName: string) {
     workerTemplate: `${ clusterName }-worker`,
     workers:        `${ clusterName }-md-0`,
     identity:       `${ clusterName }-harvester-identity`,
+    cloudConfig:    `${ clusterName }-cloud-config`,
+    registryAuth:   `${ clusterName }-registry-auth`,
   };
 }
 
@@ -212,6 +312,15 @@ export function validate(v: WizardValues): { field: string; code: string; params
   }
   if (!positiveInt(v.workers.count, 0)) {
     out.push({ field: 'workers.count', code: 'workerCount' });
+  }
+  if (v.registry?.endpoint && !registryEndpoint(v.registry.endpoint)) {
+    out.push({ field: 'registry.endpoint', code: 'registryEndpoint' });
+  }
+  if (v.registry && !v.registry.endpoint && (v.registry.username || v.registry.password)) {
+    out.push({ field: 'registry.endpoint', code: 'registryWithoutEndpoint' });
+  }
+  if (v.registry?.password && !v.registry.username) {
+    out.push({ field: 'registry.username', code: 'registryUser' });
   }
   (['controlPlane', 'workers'] as ('controlPlane' | 'workers')[]).forEach((pool) => {
     (['cpu', 'memory', 'disk'] as ('cpu' | 'memory' | 'disk')[]).forEach((f) => {
@@ -465,6 +574,17 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
     }];
   }
 
+  // Further Secrets of the cluster, owned by it like the identity so that they go with it
+  const ownedSecret = (name: string, stringData: Record<string, string>) => ({
+    apiVersion: 'v1',
+    kind:       'Secret',
+    metadata:   {
+      name, namespace: ns, labels, ...(opts.clusterUid ? { ownerReferences: identity.metadata.ownerReferences } : {})
+    },
+    type: 'Opaque',
+    stringData,
+  });
+
   // One source for the control plane address, never two.
   // `loadBalancer`: the Harvester provider creates a Harvester LoadBalancer (address by DHCP) and writes
   // its address into spec.controlPlaneEndpoint itself; the form writes neither an endpoint nor kube-vip.
@@ -532,6 +652,34 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
     }];
   }
 
+  // Harvester as the cloud provider: RKE2 installs the Harvester cloud provider and CSI driver it ships when it is
+  // told so, on servers and agents (the bootstrap provider passes the name on to the agents). Both read their
+  // credential from a file on the node; it comes from a Secret, never from the object itself. The provider ID
+  // harvester://<vm uid> is the one the Harvester provider sets as well.
+  const cloud = v.cloudProvider === 'harvester';
+  const cloudFile = {
+    path: CLOUD_CONFIG_PATH, permissions: '0600', owner: 'root:root', contentFrom: { secret: { name: n.cloudConfig, key: 'cloud-config' } }
+  };
+
+  if (cloud) {
+    controlPlane.spec.serverConfig.cloudProviderName = 'harvester';
+    controlPlane.spec.files = [
+      ...(controlPlane.spec.files || []),
+      cloudFile,
+      // The load balancers the cloud provider makes on Harvester carry the cluster's name
+      {
+        path: '/var/lib/rancher/rke2/server/manifests/elemental-harvester-cloud-provider-config.yaml', permissions: '0600', content: cloudProviderChartConfig(n.cluster)
+      },
+    ];
+  }
+
+  // A registry mirror: the same configuration on every machine
+  const registries = privateRegistries(v.registry, n.registryAuth, ns);
+
+  if (registries) {
+    controlPlane.spec.privateRegistriesConfig = registries;
+  }
+
   const workerBootstrap = {
     apiVersion: `${ API.bootstrap.group }/${ API.bootstrap.version }`,
     kind:       API.bootstrap.kind,
@@ -543,6 +691,8 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
         spec: {
           gzipUserData: false,
           agentConfig:  { airGapped: true },
+          ...(cloud ? { files: [cloudFile] } : {}),
+          ...(registries ? { privateRegistriesConfig: registries } : {}),
         },
       },
     },
@@ -577,6 +727,13 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
     {
       key: 'identity', api: API.secret, object: identity
     },
+    // Secrets the machines' bootstrap data is made from: before the objects that refer to them
+    ...(cloud ? [{
+      key: 'cloudConfig', api: API.secret, object: ownedSecret(n.cloudConfig, { 'cloud-config': opts.cloudConfig || '' })
+    }] : []),
+    ...(registries?.configs && v.registry?.username ? [{
+      key: 'registryAuth', api: API.secret, object: ownedSecret(n.registryAuth, { username: v.registry.username, password: v.registry.password || '' })
+    }] : []),
     {
       key: 'infraCluster', api: API.infraCluster, object: infraCluster
     },
@@ -605,6 +762,27 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
   }
 
   return out;
+}
+
+/**
+ * Values for the two charts RKE2 installs for Harvester: the name the cloud provider gives its load balancers.
+ * The credential path is the charts' own default (CLOUD_CONFIG_PATH) and is stated so that it does not depend on it.
+ */
+export function cloudProviderChartConfig(clusterName: string): string {
+  return [
+    'apiVersion: helm.cattle.io/v1',
+    'kind: HelmChartConfig',
+    'metadata:',
+    '  name: harvester-cloud-provider',
+    '  namespace: kube-system',
+    'spec:',
+    '  valuesContent: |-',
+    `    cloudConfigPath: ${ CLOUD_CONFIG_PATH }`,
+    '    global:',
+    '      cattle:',
+    `        clusterName: ${ clusterName }`,
+    '',
+  ].join('\n');
 }
 
 /** Kubernetes API collection path of an object, relative to the API root of the management cluster. */

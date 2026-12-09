@@ -19,6 +19,7 @@ import {
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
 import { nodeImagePlan } from '../lib/nodeimage';
+import { credentialState, identityKubeconfig, identityToken, renewPatch } from '../lib/credential';
 import {
   CATALOG_PATH, catalogLabel, componentText, currentLineage, knownReleases, notOfferedGroups, pickedRelease, withdrawnReason
 } from '../lib/catalog';
@@ -85,6 +86,9 @@ export default {
   data() {
     return {
       mgmtClusters:       [],
+      // The provider's credential: null until read (lib/credential.ts)
+      credential:         null,
+      credentialFor:      '',
       cluster:            null,
       notFound:           false,
       loadError:          '',
@@ -1113,6 +1117,7 @@ export default {
       ]);
 
       this.infra = infra;
+      this.loadCredential();
       this.controlPlane = cp;
       this.machineDeployments = mds?.items || [];
       this.templates = (templates?.items || []).reduce((acc, t) => ({ ...acc, [t.metadata.name]: t }), {});
@@ -1127,6 +1132,73 @@ export default {
       if (this.rancherReady) {
         await this.loadWorkload();
       }
+    },
+
+    /**
+     * When does the credential of the Harvester provider expire? Read from the identity Secret (the token's name
+     * only) and from Rancher's token object. Once per identity Secret and resource version; never fails the page.
+     */
+    async loadCredential() {
+      const ref = this.infra?.spec?.identitySecret;
+
+      if (!ref?.name) {
+        return;
+      }
+      const ns = ref.namespace || this.namespace;
+      let token = null;
+      let tokenObject = null;
+
+      try {
+        const secret = await this.mgmt('get', objectPath(API.secret, ns, ref.name));
+        const key = `${ ref.name }/${ secret?.metadata?.resourceVersion }`;
+
+        if (key === this.credentialFor && this.credential?.state !== 'unknown') {
+          return;
+        }
+        this.credentialFor = key;
+        token = identityToken(identityKubeconfig(secret));
+      } catch (e) {
+        token = null;
+      }
+      if (token?.name) {
+        try {
+          tokenObject = await this.request('get', `/v3/tokens/${ token.name }`);
+        } catch (e) {
+          tokenObject = null;
+        }
+      }
+      this.credential = credentialState(token, tokenObject);
+    },
+
+    /**
+     * Renew the credential: a new kubeconfig of the logged-in user for the cluster's Harvester (the call the create
+     * form makes) replaces the one in the identity Secret. One patch; the provider reads the Secret at its next look.
+     */
+    async renewCredential() {
+      const ref = this.infra?.spec?.identitySecret;
+      const harvester = (this.mgmtClusters || []).find((c) => c.id === this.harvesterId());
+
+      if (this.busy || !ref?.name) {
+        return;
+      }
+      this.busy = 'credential';
+      this.actionError = '';
+      try {
+        if (!harvester) {
+          throw new Error(this.t('elemental3.credential.noHarvester'));
+        }
+        const kubeconfig = await harvester.generateKubeConfig();
+
+        if (!kubeconfig) {
+          throw new Error('empty kubeconfig');
+        }
+        await this.mgmt('patch', objectPath(API.secret, ref.namespace || this.namespace, ref.name), renewPatch(kubeconfig), 'application/merge-patch+json');
+        this.credentialFor = '';
+        await this.loadCredential();
+      } catch (e) {
+        this.actionError = this.t('elemental3.credential.renewFailed', { error: errorText(e) }, true);
+      }
+      this.busy = '';
     },
 
     /** The EtcdRestore objects of the namespace. 404: no restore controller is installed; 403: not this user's to read. */
@@ -2387,6 +2459,40 @@ export default {
     />
 
     <template v-if="cluster">
+      <div
+        v-if="credential && ['expiring', 'expired'].includes(credential.state)"
+        class="mb-10"
+        data-testid="elemental3-credential"
+        :data-state="credential.state"
+      >
+        <Banner
+          :color="credential.state === 'expired' ? 'error' : 'warning'"
+          :label="t(`elemental3.credential.${ credential.state }`, { time: short(credential.expiresAt), days: credential.daysLeft, token: credential.tokenName }, true)"
+        />
+        <button
+          type="button"
+          class="btn btn-sm role-secondary"
+          :disabled="!!busy"
+          data-testid="elemental3-credential-renew"
+          @click="renewCredential"
+        >
+          {{ t('elemental3.credential.renew') }}
+        </button>
+      </div>
+      <div
+        v-else-if="credential"
+        class="text-muted e3-small mb-10"
+        data-testid="elemental3-credential"
+        :data-state="credential.state"
+      >
+        {{ t(`elemental3.credential.${ credential.state }${ credential.state === 'unknown' ? `.${ credential.unknownBecause }` : '' }`, { time: short(credential.expiresAt), days: credential.daysLeft, token: credential.tokenName }, true) }}
+        <a
+          v-if="credential.state !== 'unknown' || credential.unknownBecause === 'token'"
+          href="#"
+          data-testid="elemental3-credential-renew"
+          @click.prevent="renewCredential"
+        >{{ t('elemental3.credential.renew') }}</a>
+      </div>
       <Banner
         v-if="cluster.metadata.deletionTimestamp"
         color="warning"

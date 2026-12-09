@@ -304,3 +304,15 @@ page can offer "Record ... as installed"). The Kubernetes version comes from
 `elemental.suse.com/kubernetes-version` when the image has it; otherwise from the release catalog on the management
 cluster; when neither says it, only the version is asked for. Before 0.7.12 an image with the release annotation
 alone was treated as unverified and no origin was recorded.
+
+## Deploy extras (0.7.13)
+
+- **Load balancers and volumes from Harvester** (create form, off by default): RKE2 is told that its cloud provider is
+  Harvester and installs the Harvester cloud provider and CSI driver it ships. The form asks Harvester for the
+  credential as the logged-in user (`POST /k8s/clusters/<harvester>/v1/harvester/kubeconfig`: a service account
+  named after the cluster in the VM namespace), keeps it in a Secret owned by the Cluster, and every machine gets it
+  as a file through its bootstrap data.
+- **Registry mirror** (create form): every node pulls all images through it (`privateRegistriesConfig`, mirror `*`);
+  user name and password are kept in a Secret owned by the Cluster.
+- **Credential of the Harvester provider** (cluster page): when its Rancher token expires, a warning 14 days before,
+  and "Renew the credential" (a new kubeconfig of the logged-in user replaces the one in the identity Secret).

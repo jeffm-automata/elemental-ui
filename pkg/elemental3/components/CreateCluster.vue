@@ -9,7 +9,7 @@ import { Banner } from '@components/Banner';
 import { MANAGEMENT, NAMESPACE } from '@shell/config/types';
 import { _CREATE } from '@shell/config/query-params';
 import {
-  API, buildObjects, collectionPath, defaultValues, validate
+  API, buildObjects, cloudConfigRequest, cloudConfigText, collectionPath, defaultValues, validate
 } from '../lib/objects';
 import {
   NODE_IMAGE_TYPE, PREREQUISITES, endpointAccessReviews, loadBalancerRight, harvesterBase, imageOptions, keyPairOptions, namespaceOptions,
@@ -235,14 +235,16 @@ export default {
 
     validationErrors() {
       const labels = {
-        name:              this.t('elemental3.fields.name'),
-        namespace:         this.t('elemental3.fields.namespace'),
-        vmNamespace:       this.t('elemental3.fields.vmNamespace'),
-        image:             this.t('elemental3.fields.release'),
-        kubernetesVersion: this.t('elemental3.fields.kubernetesVersion'),
-        network:           this.t('elemental3.fields.network'),
-        sshKeyPair:        this.t('elemental3.fields.sshKeyPair'),
-        controlPlaneHost:  this.t('elemental3.fields.controlPlaneHost'),
+        name:                this.t('elemental3.fields.name'),
+        namespace:           this.t('elemental3.fields.namespace'),
+        vmNamespace:         this.t('elemental3.fields.vmNamespace'),
+        image:               this.t('elemental3.fields.release'),
+        kubernetesVersion:   this.t('elemental3.fields.kubernetesVersion'),
+        network:             this.t('elemental3.fields.network'),
+        sshKeyPair:          this.t('elemental3.fields.sshKeyPair'),
+        controlPlaneHost:    this.t('elemental3.fields.controlPlaneHost'),
+        'registry.endpoint': this.t('elemental3.registry.endpoint'),
+        'registry.username': this.t('elemental3.registry.username'),
       };
       const poolLabel = (field) => {
         const [pool, f] = field.split('.');
@@ -398,7 +400,9 @@ export default {
 
     /** Asks the API server to validate and authorise every object without storing anything. */
     async dryRun() {
-      const objects = buildObjects(this.form, { kubeconfig: 'dry-run', clusterUid: PLACEHOLDER_UID });
+      const objects = buildObjects(this.form, {
+        kubeconfig: 'dry-run', cloudConfig: 'dry-run', clusterUid: PLACEHOLDER_UID
+      });
       const results = await Promise.allSettled(objects.map((o) => this.request('post', `${ collectionPath(o.api, o.object.metadata.namespace) }?dryRun=All`, o.object)));
       const errors = [];
 
@@ -462,8 +466,31 @@ export default {
         return;
       }
 
+      // The credential of the Harvester cloud provider and CSI driver, when they were asked for: Harvester makes a
+      // service account for the cluster in the VM namespace and answers with its kubeconfig (the call Rancher's own
+      // cluster form makes). It is asked for before anything is created: without it the option cannot be kept.
+      let cloudConfig = '';
+
+      if (this.form.cloudProvider === 'harvester') {
+        try {
+          const req = cloudConfigRequest(this.harvesterClusterId, this.form.name, this.form.vmNamespace);
+
+          cloudConfig = cloudConfigText(await this.$store.dispatch('management/request', {
+            url: req.url, method: 'post', data: req.data, headers: { 'content-type': 'application/json' }
+          }));
+          if (!/^\s*apiVersion:/m.test(cloudConfig)) {
+            throw new Error('Harvester did not answer with a kubeconfig');
+          }
+        } catch (e) {
+          this.errors = [this.t('elemental3.save.cloudConfig', { error: errorText(e), namespace: this.form.vmNamespace }, true)];
+          btnCb(false);
+
+          return;
+        }
+      }
+
       const created = [];
-      let objects = buildObjects(this.form, { kubeconfig });
+      let objects = buildObjects(this.form, { kubeconfig, cloudConfig });
       let current = objects[0];
 
       try {
@@ -471,7 +498,9 @@ export default {
         const cluster = await this.request('post', collectionPath(API.cluster, this.form.namespace), current.object);
 
         created.push(current);
-        objects = buildObjects(this.form, { kubeconfig, clusterUid: cluster?.metadata?.uid });
+        objects = buildObjects(this.form, {
+          kubeconfig, cloudConfig, clusterUid: cluster?.metadata?.uid
+        });
 
         for (const o of objects.slice(1)) {
           current = o;
@@ -786,6 +815,73 @@ export default {
               data-testid="elemental3-auto-replace"
             />
           </div>
+        </div>
+      </div>
+
+      <h3 class="mt-20">
+        {{ t('elemental3.sections.services') }}
+      </h3>
+      <div class="row mb-10">
+        <div class="col span-8">
+          <Checkbox
+            :value="form.cloudProvider === 'harvester'"
+            :mode="mode"
+            :label="t('elemental3.cloudProvider.label')"
+            :tooltip="t('elemental3.cloudProvider.tooltip')"
+            data-testid="elemental3-cloud-provider"
+            @update:value="form.cloudProvider = $event ? 'harvester' : 'none'"
+          />
+        </div>
+      </div>
+      <div class="row mb-10">
+        <div class="col span-5">
+          <LabeledInput
+            v-model:value="form.registry.endpoint"
+            :mode="mode"
+            :label="t('elemental3.registry.endpoint')"
+            :tooltip="t('elemental3.registry.endpointTooltip')"
+            placeholder="registry.example.com:5000"
+            data-testid="elemental3-registry-endpoint"
+          />
+        </div>
+        <div
+          v-if="form.registry.endpoint"
+          class="col span-3"
+        >
+          <LabeledInput
+            v-model:value="form.registry.username"
+            :mode="mode"
+            :label="t('elemental3.registry.username')"
+            data-testid="elemental3-registry-username"
+          />
+        </div>
+        <div
+          v-if="form.registry.endpoint"
+          class="col span-3"
+        >
+          <LabeledInput
+            v-model:value="form.registry.password"
+            :mode="mode"
+            type="password"
+            :label="t('elemental3.registry.password')"
+            data-testid="elemental3-registry-password"
+          />
+        </div>
+      </div>
+      <div
+        v-if="form.registry.endpoint"
+        class="row mb-20"
+      >
+        <div class="col span-8">
+          <Checkbox
+            v-model:value="form.registry.insecure"
+            :mode="mode"
+            :label="t('elemental3.registry.insecure')"
+            data-testid="elemental3-registry-insecure"
+          />
+          <p class="text-muted e3-small">
+            {{ t('elemental3.registry.note') }}
+          </p>
         </div>
       </div>
     </div>

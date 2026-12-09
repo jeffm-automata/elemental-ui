@@ -11,6 +11,7 @@ elemental3:
     harvester: Harvester
     controlPlane: Control plane machines
     workers: Worker machines
+    services: Load balancers, storage and registry
   fields:
     harvesterCluster: Harvester Cluster
     name: Cluster Name
@@ -53,9 +54,13 @@ elemental3:
     controlPlaneCount: 'The control plane needs at least one machine.'
     workerCount: 'Worker Machine Count must be zero or more.'
     size: '{field} must be a whole number of at least 1.'
+    registryEndpoint: 'Registry mirror must be a host, host:port or URL, for example registry.example.com:5000 or http://10.0.0.5:5000.'
+    registryWithoutEndpoint: 'A user name or password for the registry mirror needs the mirror itself.'
+    registryUser: 'A password for the registry mirror needs a user name.'
   save:
     denied: 'Cannot create {kind} "{name}" in namespace {namespace}: {error}'
     kubeconfig: 'Could not create a kubeconfig for the Harvester cluster: {error}'
+    cloudConfig: 'Harvester did not hand out a credential for the cloud provider in namespace {namespace}: {error}. Nothing was created. Clear "Load balancers and volumes from Harvester" to create the cluster without them.'
     failed: 'Creating {kind} "{name}" failed: {error}'
     rolledBack: 'The objects created before the failure were deleted again.'
     rollbackFailed: 'Could not delete {kind} "{name}" again: {error}'
@@ -69,6 +74,28 @@ elemental3:
     deleting: Deleting
     restoring: Restoring
     unreachable: Control plane unreachable
+  credential:
+    valid: 'Harvester credential of this cluster: valid until {time} ({days} days).'
+    noExpiry: 'Harvester credential of this cluster: its token has no expiry.'
+    expiring: 'The Harvester credential of this cluster expires {time} ({days, plural, =0 {in less than a day} =1 {in 1 day} other {in # days}}). After that machines can no longer be created, replaced or deleted; the cluster itself keeps running. Renew it now: one click, nothing restarts.'
+    expired: 'The Harvester credential of this cluster expired {time}. Machines cannot be created, replaced or deleted until it is renewed; the cluster itself keeps running.'
+    unknown:
+      secret: 'Harvester credential of this cluster: its Secret cannot be read with your account, so its expiry is not known.'
+      notRancher: 'Harvester credential of this cluster: not a Rancher token (a service account or certificate); its expiry is not read here.'
+      token: 'Harvester credential of this cluster: token {token} belongs to another user or no longer exists, so its expiry is not known.'
+    renew: Renew the credential
+    renewFailed: 'The credential was not renewed: {error}'
+    noHarvester: 'the Harvester cluster of this cluster is not known'
+  cloudProvider:
+    label: 'Load balancers and volumes from Harvester (Harvester cloud provider and CSI driver)'
+    tooltip: 'RKE2 installs the Harvester cloud provider and the Harvester CSI driver it ships. A Service of type LoadBalancer then gets an address from Harvester, and a PersistentVolumeClaim of storage class "harvester" gets a Harvester volume. Harvester creates a service account for the cluster in the VM namespace for this; no administrator is needed.'
+  registry:
+    endpoint: Registry mirror (optional)
+    endpointTooltip: 'Every node pulls all container images through this registry: Kubernetes, the applications of the release, and the operating system image of an upgrade. https unless the value starts with http://.'
+    username: User name
+    password: Password
+    insecure: Do not verify the certificate of the registry mirror
+    note: 'User name and password are kept in a Secret that belongs to the cluster. The bootstrap provider writes them into /etc/rancher/rke2/registries.yaml on each machine through the machine''s bootstrap data. The release manifest itself is read by the Lifecycle Manager from the repository the Release names, not through this mirror.'
   endpoint:
     loadBalancer: 'Control plane address: assigned by Harvester (a load balancer in the VM namespace, address by DHCP). The cluster page shows it after creation.'
     denied: 'Your Harvester account may not create and delete load balancers in namespace {namespace}, so the Harvester provider cannot create the one for the control plane. Ask for that right (loadbalancers.loadbalancer.harvesterhci.io: create, delete), or use a fixed address below.'
