@@ -33,6 +33,7 @@ elemental3:
   releaseOption:
     nodeImage: '{release} ({version})'
     annotatedImage: '{release} ({version}) · image {name}'
+    releaseImage: '{release} · image {name}'
     image: '{name} (not verified: the image does not say what it contains)'
   prerequisites:
     title: 'Creating this cluster will probably be refused:'
@@ -563,6 +564,7 @@ elemental3:
       PreflightPassed: Checks before the upgrade
     rollbackNote: 'Going back to an earlier release is not offered: the Lifecycle Manager refuses a lower version. A failed OS update is rolled back on the node by its snapshot; the Release API does not report snapshots, so this page cannot show them.'
     unverifiedImage: 'Nothing says which Elemental release or Kubernetes version this image contains (it has no release annotations and was not delivered by the image build operator). It may not be an Elemental 3 node image at all. If the version entered here is not the one in the image, the cluster will not come up or will report a wrong version.'
+    releaseWithoutVersion: 'This image names its release ({release}), which is recorded as the release the cluster is created from. Nothing says which Kubernetes version the release contains (the image has no annotation elemental.suse.com/kubernetes-version and the release catalog does not list the release): enter it.'
   readiness:
     title:
       ready: Ready for an upgrade

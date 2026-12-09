@@ -16,6 +16,8 @@ import {
   networkOptions, nodeImageOptions, errorText
 } from '../lib/harvester';
 import { DETAIL_ROUTE, BLANK_CLUSTER } from '../product';
+import { CATALOG_PATH, catalogOptions } from '../lib/catalog';
+import { manifestRef } from '../lib/release';
 
 const MGMT_API = '/k8s/clusters/local';
 const PLACEHOLDER_UID = '00000000-0000-0000-0000-000000000000';
@@ -55,6 +57,22 @@ export default {
       this.mgmtClusters = await store.dispatch('management/findAll', { type: MANAGEMENT.CLUSTER });
     } catch (e) {
       this.mgmtClusters = [];
+    }
+
+    // The release catalog says which Kubernetes version a release contains: an image that names its release needs
+    // no second annotation for it. Without a catalog (not installed, not readable) the version is asked for.
+    try {
+      const res = await store.dispatch('management/request', { url: `/k8s/clusters/local${ CATALOG_PATH }` });
+      const map = {};
+
+      catalogOptions(res?.items || res?.data || []).forEach((o) => {
+        if (o.kubernetes) {
+          map[manifestRef(o)] = o.kubernetes;
+        }
+      });
+      this.catalogKubernetes = map;
+    } catch (e) {
+      this.catalogKubernetes = {};
     }
 
     try {
@@ -97,6 +115,8 @@ export default {
       mgmtNamespaces:     [],
       operatorInstalled:  false,
       nodeImages:         [],
+      // manifest reference -> Kubernetes version, from the release catalog on the management cluster ({} when it cannot be read)
+      catalogKubernetes:  {},
       harvester:          {
         loading: false, namespaces: [], images: [], networks: [], keyPairs: []
       },
@@ -160,14 +180,14 @@ export default {
         label: this.t('elemental3.releaseOption.nodeImage', { release: o.release, version: o.value.kubernetesVersion }),
       }));
       const known = fromOperator.map((o) => o.value);
-      const plain = imageOptions(this.harvester.images)
+      const plain = imageOptions(this.harvester.images, (manifest) => this.catalogKubernetes[manifest] || '')
         .filter((o) => !known.includes(o.value.image))
         .map((o) => ({
           info:  o.value,
           value: o.value.image,
           label: o.value.verified ? this.t('elemental3.releaseOption.annotatedImage', {
             release: o.release, version: o.value.kubernetesVersion, name: o.name
-          }) : this.t('elemental3.releaseOption.image', { name: o.name }),
+          }) : (o.value.releaseManifest ? this.t('elemental3.releaseOption.releaseImage', { release: o.release, name: o.name }) : this.t('elemental3.releaseOption.image', { name: o.name })),
         }));
 
       return [...fromOperator, ...plain];
@@ -607,10 +627,16 @@ export default {
         </div>
       </div>
       <Banner
-        v-if="needsKubernetesVersion"
+        v-if="needsKubernetesVersion && !release.releaseManifest"
         color="warning"
         data-testid="elemental3-unverified-image"
         :label="t('elemental3.release.unverifiedImage')"
+      />
+      <Banner
+        v-if="needsKubernetesVersion && release.releaseManifest"
+        color="info"
+        data-testid="elemental3-release-without-version"
+        :label="t('elemental3.release.releaseWithoutVersion', { release: release.releaseManifest }, true)"
       />
       <p class="text-muted mb-20">
         {{ t('elemental3.arch') }}

@@ -295,3 +295,12 @@ create one machine that restores the snapshot from the bucket before RKE2 starts
   when the pool has shrunk, with a line that says so, instead of keeping Upgrade disabled.
 - **Attempts that ended without success** (`status.failedAttempts`) are listed under the release: node, time,
   container, exit code and reason.
+
+## Node images that name their release (0.7.12)
+
+A Harvester image with the annotation `elemental.suse.com/release-manifest: <repository>:<version>` is offered in the
+create form as that release, and the release is written on the Cluster as what it was created from (so the cluster
+page can offer "Record ... as installed"). The Kubernetes version comes from
+`elemental.suse.com/kubernetes-version` when the image has it; otherwise from the release catalog on the management
+cluster; when neither says it, only the version is asked for. Before 0.7.12 an image with the release annotation
+alone was treated as unverified and no origin was recorded.

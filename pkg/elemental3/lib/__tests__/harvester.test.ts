@@ -75,21 +75,68 @@ describe('imageOptions', () => {
 
     expect(out[0].release).toBe('rke2-manifest:1.37.1-17.1');
     expect(out[0].value).toStrictEqual({
-      image: 'tenant/e3-1371', kubernetesVersion: 'v1.37.1+rke2r1', releaseManifest: 'registry.example/uc/rke2-manifest:1.37.1-17.1', fromOperator: false, verified: true
+      image: 'tenant/e3-1371', kubernetesVersion: 'v1.37.1+rke2r1', releaseManifest: 'registry.example/uc/rke2-manifest:1.37.1-17.1', fromOperator: false, verified: true, kubernetesFrom: 'annotation'
     });
   });
 
   it.each([
     ['no annotations', undefined],
-    ['the release only', { [IMAGE_RELEASE_ANNOTATION]: 'registry.example/uc/rke2-manifest:1.37.1-17.1' }],
     ['the version only', { [IMAGE_KUBERNETES_ANNOTATION]: 'v1.37.1+rke2r1' }],
-    ['a version that is not an RKE2 version', { [IMAGE_RELEASE_ANNOTATION]: 'registry.example/uc/rke2-manifest:1.37.1-17.1', [IMAGE_KUBERNETES_ANNOTATION]: '1.37' }],
   ])('lists an image with %s as not verified and takes nothing from it', (_what, annotations) => {
     const out = imageOptions([image('some', annotations)]);
 
     expect(out[0].value.verified).toBe(false);
     expect(out[0].value.kubernetesVersion).toBe('');
     expect(out[0].value.releaseManifest).toBe('');
+  });
+
+  // 0.7.12 (L4b, finding 2): the import sets the release annotation only
+  const MANIFEST = 'registry.example/uc/rke2-manifest:1.37.1-17.1';
+
+  it('takes the Kubernetes version of an image that names only its release from the release catalog', () => {
+    const out = imageOptions([image('e3', { [IMAGE_RELEASE_ANNOTATION]: MANIFEST })], (m) => (m === MANIFEST ? 'v1.37.1+rke2r1' : ''));
+
+    expect(out[0].release).toBe('rke2-manifest:1.37.1-17.1');
+    expect(out[0].value).toStrictEqual({
+      image: 'tenant/e3', kubernetesVersion: 'v1.37.1+rke2r1', releaseManifest: MANIFEST, fromOperator: false, verified: true, kubernetesFrom: 'catalog'
+    });
+  });
+
+  it('prefers the version the image itself states over the catalog', () => {
+    const out = imageOptions([image('e3', { [IMAGE_RELEASE_ANNOTATION]: MANIFEST, [IMAGE_KUBERNETES_ANNOTATION]: 'v1.37.1+rke2r2' })], () => 'v1.37.1+rke2r1');
+
+    expect(out[0].value.kubernetesVersion).toBe('v1.37.1+rke2r2');
+    expect(out[0].value.kubernetesFrom).toBe('annotation');
+  });
+
+  it.each([
+    ['no catalog', undefined],
+    ['a catalog that does not list the release', () => ''],
+    ['a catalog entry that is not an RKE2 version', () => '1.37'],
+  ])('keeps the release of an image that names it (it is the origin of the cluster) and asks only for the version with %s', (_what, kubernetesOf) => {
+    const out = imageOptions([image('e3', { [IMAGE_RELEASE_ANNOTATION]: MANIFEST })], kubernetesOf as any);
+
+    expect(out[0].value).toStrictEqual({
+      image: 'tenant/e3', kubernetesVersion: '', releaseManifest: MANIFEST, fromOperator: false, verified: false, kubernetesFrom: ''
+    });
+    expect(out[0].release).toBe('rke2-manifest:1.37.1-17.1');
+  });
+
+  it('a stated version that is not an RKE2 version is not taken; the catalog is asked', () => {
+    const annotations = { [IMAGE_RELEASE_ANNOTATION]: MANIFEST, [IMAGE_KUBERNETES_ANNOTATION]: '1.37' };
+
+    expect(imageOptions([image('e3', annotations)])[0].value).toMatchObject({
+      verified: false, kubernetesVersion: '', releaseManifest: MANIFEST
+    });
+    expect(imageOptions([image('e3', annotations)], () => 'v1.37.1+rke2r1')[0].value).toMatchObject({
+      verified: true, kubernetesVersion: 'v1.37.1+rke2r1', kubernetesFrom: 'catalog'
+    });
+  });
+
+  it('never takes a version for an image that does not name its release, whatever the catalog says', () => {
+    expect(imageOptions([image('e3', { [IMAGE_KUBERNETES_ANNOTATION]: 'v1.37.1+rke2r1' })], () => 'v1.37.1+rke2r1')[0].value).toStrictEqual({
+      image: 'tenant/e3', kubernetesVersion: '', releaseManifest: '', fromOperator: false, verified: false
+    });
   });
 
   it('lists described images before images nobody vouches for', () => {

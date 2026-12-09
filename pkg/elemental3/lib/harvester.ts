@@ -41,6 +41,11 @@ export interface ReleaseValue {
   fromOperator: boolean;
   /** True when the release and Kubernetes version are stated by the operator or by the image's annotations */
   verified: boolean;
+  /**
+   * Where the Kubernetes version comes from: 'annotation' (the image says it), 'catalog' (the image names its
+   * release and the release catalog knows the Kubernetes version of that release), 'operator', or '' (not known).
+   */
+  kubernetesFrom?: '' | 'annotation' | 'catalog' | 'operator';
 }
 
 export function harvesterBase(clusterId: string): string {
@@ -121,11 +126,15 @@ const IMAGE_VERSION_RE = /^v\d+\.\d+\.\d+\+rke2r\d+$/;
 /**
  * Disk images in Harvester that finished importing. Installer ISOs are left out.
  *
- * An image that carries both release annotations is offered as a release and its Kubernetes version is
- * taken from the annotation. An image without them is still listed, marked as not verified: nothing in
- * Harvester says what such an image contains.
+ * An image that names its release (IMAGE_RELEASE_ANNOTATION) is offered as that release, and the release is what
+ * the cluster is created from: it is written on the Cluster as its origin. The Kubernetes version comes from
+ * IMAGE_KUBERNETES_ANNOTATION; an image without it gets the version the release catalog states for that release
+ * (`kubernetesOf`, 0.7.12: the import described in design/node-image-per-release.md sets the release annotation
+ * only, and the form then called such an image "unverified" and recorded no origin). When neither says it, the
+ * release is still known and only the Kubernetes version is asked for. An image without the release annotation
+ * is listed as not verified: nothing in Harvester says what it contains.
  */
-export function imageOptions(images: any[]): (Option<ReleaseValue> & { name: string; release: string })[] {
+export function imageOptions(images: any[], kubernetesOf?: (manifest: string) => string): (Option<ReleaseValue> & { name: string; release: string })[] {
   return (images || [])
     .filter((i) => conditionTrue(i, 'Imported'))
     .filter((i) => !`${ i.spec?.displayName || '' }`.toLowerCase().endsWith('.iso'))
@@ -133,19 +142,22 @@ export function imageOptions(images: any[]): (Option<ReleaseValue> & { name: str
       const name = `${ i.metadata?.namespace }/${ i.spec?.displayName || i.metadata?.name }`;
       const annotations = i.metadata?.annotations || {};
       const manifest = `${ annotations[IMAGE_RELEASE_ANNOTATION] || '' }`.trim();
-      const version = `${ annotations[IMAGE_KUBERNETES_ANNOTATION] || '' }`.trim();
-      const described = !!manifest && IMAGE_VERSION_RE.test(version);
+      const stated = `${ annotations[IMAGE_KUBERNETES_ANNOTATION] || '' }`.trim();
+      const fromCatalog = manifest && kubernetesOf ? `${ kubernetesOf(manifest) || '' }`.trim() : '';
+      const from = !manifest ? '' : (IMAGE_VERSION_RE.test(stated) ? 'annotation' : (IMAGE_VERSION_RE.test(fromCatalog) ? 'catalog' : ''));
+      const version = from === 'annotation' ? stated : (from === 'catalog' ? fromCatalog : '');
 
       return {
         name,
-        release: described ? releaseName(manifest) : '',
+        release: manifest ? releaseName(manifest) : '',
         label:   name,
         value:   {
           image:             nsName(i),
-          kubernetesVersion: described ? version : '',
-          releaseManifest:   described ? manifest : '',
+          kubernetesVersion: version,
+          releaseManifest:   manifest,
           fromOperator:      false,
-          verified:          described,
+          verified:          !!manifest && !!version,
+          ...(manifest ? { kubernetesFrom: from as ReleaseValue['kubernetesFrom'] } : {}),
         },
       };
     })
