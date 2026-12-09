@@ -7,6 +7,7 @@ import {
 } from '../lib/objects';
 import { clusterState, poolRows } from '../lib/status';
 import { RELEASE_API, appliedVersion, parseManifestRef, runningKubernetes } from '../lib/release';
+import { requestOptions } from '../lib/request';
 import { errorText } from '../lib/harvester';
 import { Elemental3HarvesterProvisioner } from '../provisioner';
 import { DETAIL_ROUTE, BLANK_CLUSTER } from '../product';
@@ -74,7 +75,7 @@ export default {
 
   methods: {
     get(path) {
-      return this.$store.dispatch('management/request', { url: `${ MGMT_API }${ path }` });
+      return this.$store.dispatch('management/request', requestOptions('get', `${ MGMT_API }${ path }`));
     },
 
     async listAll(api, namespaces) {
@@ -171,7 +172,7 @@ export default {
       const found = {};
 
       await Promise.allSettled(this.rows.filter((r) => r.rancher && r.rancherReady).map(async(r) => {
-        const list = await this.$store.dispatch('management/request', { url: `/k8s/clusters/${ r.rancher }/apis/${ RELEASE_API.group }/${ RELEASE_API.version }/${ RELEASE_API.resource }` });
+        const list = await this.$store.dispatch('management/request', requestOptions('get', `/k8s/clusters/${ r.rancher }/apis/${ RELEASE_API.group }/${ RELEASE_API.version }/${ RELEASE_API.resource }`));
         const v = appliedVersion((list?.items || [])[0]);
 
         if (v) {

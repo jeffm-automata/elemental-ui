@@ -18,6 +18,8 @@ import {
 import { DETAIL_ROUTE, BLANK_CLUSTER } from '../product';
 import { CATALOG_PATH, catalogOptions } from '../lib/catalog';
 import { manifestRef } from '../lib/release';
+import { requestOptions } from '../lib/request';
+import { makeIdentity } from '../lib/credential';
 
 const MGMT_API = '/k8s/clusters/local';
 const PLACEHOLDER_UID = '00000000-0000-0000-0000-000000000000';
@@ -62,7 +64,7 @@ export default {
     // The release catalog says which Kubernetes version a release contains: an image that names its release needs
     // no second annotation for it. Without a catalog (not installed, not readable) the version is asked for.
     try {
-      const res = await store.dispatch('management/request', { url: `/k8s/clusters/local${ CATALOG_PATH }` });
+      const res = await store.dispatch('management/request', requestOptions('get', `/k8s/clusters/local${ CATALOG_PATH }`));
       const map = {};
 
       catalogOptions(res?.items || res?.data || []).forEach((o) => {
@@ -94,7 +96,7 @@ export default {
 
     // Who is creating: Rancher's id of the logged-in user, for the creator annotation on the Cluster
     try {
-      const me = await store.dispatch('rancher/request', { url: '/v3/users?me=true' });
+      const me = await store.dispatch('rancher/request', requestOptions('get', '/v3/users?me=true'));
 
       this.form.creatorId = me?.data?.[0]?.id || '';
     } catch (e) {
@@ -307,7 +309,7 @@ export default {
   methods: {
     async loadHarvester(clusterId) {
       const base = harvesterBase(clusterId);
-      const get = (type) => this.$store.dispatch('management/request', { url: `${ base }/${ type }` });
+      const get = (type) => this.send('get', `${ base }/${ type }`);
 
       this.harvester.loading = true;
       this.harvesterError = '';
@@ -360,13 +362,8 @@ export default {
       const url = `/k8s/clusters/${ clusterId }/apis/authorization.k8s.io/v1/selfsubjectaccessreviews`;
       const answers = await Promise.all(endpointAccessReviews(vmNamespace).map(async(r) => {
         try {
-          const res = await this.$store.dispatch('management/request', {
-            url,
-            method:  'post',
-            headers: { 'content-type': 'application/json' },
-            data:    {
-              apiVersion: 'authorization.k8s.io/v1', kind: 'SelfSubjectAccessReview', spec: r.spec
-            }
+          const res = await this.send('post', url, {
+            apiVersion: 'authorization.k8s.io/v1', kind: 'SelfSubjectAccessReview', spec: r.spec
           });
 
           return res?.status?.allowed === true;
@@ -381,16 +378,13 @@ export default {
       this.lbRight = loadBalancerRight(answers);
     },
 
+    // Every request of the form: a 401 from another cluster must not log the user out (lib/request.ts)
+    send(method, url, data) {
+      return this.$store.dispatch('management/request', requestOptions(method, url, data));
+    },
+
     request(method, path, data) {
-      const opt = {
-        url: `${ MGMT_API }${ path }`, method, headers: { 'content-type': 'application/json' }
-      };
-
-      if (data) {
-        opt.data = data;
-      }
-
-      return this.$store.dispatch('management/request', opt);
+      return this.send(method, `${ MGMT_API }${ path }`, data);
     },
 
     describe(o) {
@@ -452,14 +446,14 @@ export default {
       // The identity CAPHV uses on Harvester: a kubeconfig of the logged-in user for the Harvester cluster,
       // the same call Rancher's Harvester cloud credential makes
       let kubeconfig;
+      let identity;
 
       try {
         const cluster = this.mgmtClusters.find((c) => c.id === this.harvesterClusterId);
 
-        kubeconfig = await cluster.generateKubeConfig();
-        if (!kubeconfig) {
-          throw new Error('empty kubeconfig');
-        }
+        // What Rancher says about it (its name, when it expires) is written on the HarvesterCluster: names and a time
+        identity = await makeIdentity(cluster, (url, data) => this.send('post', url, data));
+        kubeconfig = identity.kubeconfig;
       } catch (e) {
         this.errors = [this.t('elemental3.save.kubeconfig', { error: errorText(e) }, true)];
         btnCb(false);
@@ -476,9 +470,7 @@ export default {
         try {
           const req = cloudConfigRequest(this.harvesterClusterId, this.form.name, this.form.vmNamespace);
 
-          cloudConfig = cloudConfigText(await this.$store.dispatch('management/request', {
-            url: req.url, method: 'post', data: req.data, headers: { 'content-type': 'application/json' }
-          }));
+          cloudConfig = cloudConfigText(await this.send('post', req.url, req.data));
           if (!/^\s*apiVersion:/m.test(cloudConfig)) {
             throw new Error('Harvester did not answer with a kubeconfig');
           }
@@ -491,7 +483,9 @@ export default {
       }
 
       const created = [];
-      let objects = buildObjects(this.form, { kubeconfig, cloudConfig });
+      let objects = buildObjects(this.form, {
+        kubeconfig, cloudConfig, identity
+      });
       let current = objects[0];
 
       try {
@@ -500,7 +494,7 @@ export default {
 
         created.push(current);
         objects = buildObjects(this.form, {
-          kubeconfig, cloudConfig, clusterUid: cluster?.metadata?.uid
+          kubeconfig, cloudConfig, identity, clusterUid: cluster?.metadata?.uid
         });
 
         for (const o of objects.slice(1)) {

@@ -18,7 +18,9 @@
  */
 
 /** Warn this many days before the token expires. */
-import { IDENTITY_TOKEN_ANNOTATION, identityTokenName } from './objects';
+import {
+  IDENTITY_EXPIRES_ANNOTATION, IDENTITY_KUBECONFIG_ANNOTATION, IDENTITY_TOKEN_ANNOTATION, IdentityRecord, identityAnnotations, identityRecord, identityTokenName
+} from './objects';
 
 export const EXPIRY_WARNING_DAYS = 14;
 
@@ -43,7 +45,7 @@ export function identityToken(kubeconfig: string): IdentityToken {
 
 /**
  * The token of a cluster's identity as the HarvesterCluster names it. null: the object says nothing (a cluster
- * created before 0.7.14, by the harness, or from Git), so the expiry is not known until the credential is renewed here.
+ * created before 0.7.14, by a script, or from Git), so the expiry is not known until the credential is renewed here.
  */
 export function recordedToken(infraCluster: any): IdentityToken | null {
   const name = `${ infraCluster?.metadata?.annotations?.[IDENTITY_TOKEN_ANNOTATION] || '' }`.trim();
@@ -51,6 +53,26 @@ export function recordedToken(infraCluster: any): IdentityToken | null {
   return name ? {
     name, server: '', throughRancher: true
   } : null;
+}
+
+/**
+ * What the HarvesterCluster says about its identity. `expiresAt` is what Rancher stated when the identity was made
+ * (0.7.15): with it nothing has to be asked. Without it, `tokenPath` is where Rancher shows the token named on the
+ * object: /v3/tokens/<name>, or /v1/ext.cattle.io.tokens/<name> for a token whose name starts with ext/.
+ * The path is only ever READ.
+ */
+export function recordedIdentity(infraCluster: any): { token: IdentityToken | null; kubeconfig: string; expiresAt: string; tokenPath: string } {
+  const a = infraCluster?.metadata?.annotations || {};
+  const token = recordedToken(infraCluster);
+  const expiresAt = `${ a[IDENTITY_EXPIRES_ANNOTATION] || '' }`.trim();
+  const bare = token ? token.name.replace(/^ext\//, '') : '';
+
+  return {
+    token,
+    kubeconfig: `${ a[IDENTITY_KUBECONFIG_ANNOTATION] || '' }`.trim(),
+    expiresAt:  Number.isNaN(new Date(expiresAt).getTime()) ? '' : expiresAt,
+    tokenPath:  !token || !/^[a-z0-9][-a-z0-9.]*$/i.test(bare) ? '' : (token.name.startsWith('ext/') ? `/v1/ext.cattle.io.tokens/${ bare }` : `/v3/tokens/${ bare }`),
+  };
 }
 
 export type CredentialState = 'valid' | 'expiring' | 'expired' | 'noExpiry' | 'unknown';
@@ -66,15 +88,16 @@ export interface Credential {
 }
 
 /**
- * The state of the credential from the token object Rancher returned (null: it could not be read).
- * Rancher states `expired` and `expiresAt`; a token without a lifetime has an empty expiresAt.
+ * The state of the credential from the token object Rancher returned (null: it could not be read), or from
+ * `{ expiresAt }` as the HarvesterCluster records it. Rancher states `expired` and `expiresAt`; a token without a
+ * lifetime has an empty expiresAt.
  */
 export function credentialState(token: IdentityToken | null, tokenObject: any, now: Date = new Date()): Credential {
   const base = {
     tokenName: token?.name || '', expiresAt: '', daysLeft: null
   };
 
-  if (!token || !token.name) {
+  if ((!token || !token.name) && !tokenObject?.expiresAt) {
     return {
       ...base, state: 'unknown', unknownBecause: 'notRecorded'
     };
@@ -84,14 +107,15 @@ export function credentialState(token: IdentityToken | null, tokenObject: any, n
       ...base, state: 'unknown', unknownBecause: 'token'
     };
   }
-  const expiresAt = `${ tokenObject.expiresAt || '' }`;
+  // Rancher's v3 token states expiresAt and expired at the top; an ext token states them in its status
+  const expiresAt = `${ tokenObject.expiresAt || tokenObject.status?.expiresAt || '' }`;
 
   if (!expiresAt) {
-    return { ...base, state: tokenObject.expired === true ? 'expired' : 'noExpiry' };
+    return { ...base, state: (tokenObject.expired ?? tokenObject.status?.expired) === true ? 'expired' : 'noExpiry' };
   }
   const ms = new Date(expiresAt).getTime() - now.getTime();
   const daysLeft = Number.isNaN(ms) ? null : Math.floor(ms / 86400000);
-  const expired = tokenObject.expired === true || (!Number.isNaN(ms) && ms <= 0);
+  const expired = (tokenObject.expired ?? tokenObject.status?.expired) === true || (!Number.isNaN(ms) && ms <= 0);
 
   return {
     ...base, expiresAt, daysLeft, state: expired ? 'expired' : (daysLeft !== null && daysLeft < EXPIRY_WARNING_DAYS ? 'expiring' : 'valid')
@@ -118,7 +142,51 @@ export function renewedIdentity(name: string, namespace: string, kubeconfig: str
   };
 }
 
-/** The merge patch that records the new token's name on the HarvesterCluster. */
-export function recordTokenPatch(kubeconfig: string): any {
-  return { metadata: { annotations: { [IDENTITY_TOKEN_ANNOTATION]: identityTokenName(kubeconfig) } } };
+/**
+ * The merge patch that records a renewed identity on the HarvesterCluster. An annotation the new identity does not
+ * give is removed (null), so that nothing of the old one stays.
+ */
+export function recordIdentityPatch(id: IdentityRecord): any {
+  const known = identityAnnotations(id);
+  const annotations: Record<string, string | null> = {};
+
+  [IDENTITY_TOKEN_ANNOTATION, IDENTITY_KUBECONFIG_ANNOTATION, IDENTITY_EXPIRES_ANNOTATION].forEach((k) => {
+    annotations[k] = known[k] || null;
+  });
+
+  return { metadata: { annotations } };
+}
+
+/** Body of the request that makes a kubeconfig for one cluster as the logged-in user (Rancher 2.12 and later). */
+export const KUBECONFIG_COLLECTION = '/v1/ext.cattle.io.kubeconfigs';
+
+export function kubeconfigRequest(clusterId: string): any {
+  return { type: 'ext.cattle.io.kubeconfig', spec: { clusters: [clusterId], includeDefaultEntry: false } };
+}
+
+/**
+ * Makes the identity for a cluster on the given Harvester: a new kubeconfig of the logged-in user. Rancher is asked
+ * for a Kubeconfig object (what its own "Download KubeConfig" does), because the answer says when it expires and
+ * what it is called; where that is not available, the cluster's own generateKubeConfig is used and only the token's
+ * name is known. `post` sends a request with the extension's own options (lib/request.ts): it never logs the user out.
+ */
+export async function makeIdentity(harvesterCluster: any, post: (url: string, data: any) => Promise<any>): Promise<IdentityRecord> {
+  try {
+    const record = identityRecord(await post(KUBECONFIG_COLLECTION, kubeconfigRequest(harvesterCluster.id)));
+
+    if (record.kubeconfig) {
+      return record;
+    }
+  } catch (e) {
+    // an older Rancher, or the type is not offered to this user: the way that worked before
+  }
+  const kubeconfig = await harvesterCluster.generateKubeConfig();
+
+  if (!kubeconfig) {
+    throw new Error('empty kubeconfig');
+  }
+
+  return {
+    kubeconfig, name: '', expiresAt: ''
+  };
 }

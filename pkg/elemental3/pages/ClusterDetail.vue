@@ -6,7 +6,6 @@ import LabeledSelect from '@shell/components/form/LabeledSelect';
 import { Banner } from '@components/Banner';
 import { MANAGEMENT } from '@shell/config/types';
 import {
-  cloudServiceAccountPath,
   API, READ_API, ACCESS_REVIEW_PATH, CLUSTER_NAME_LABEL, HARVESTER_CLUSTER_ANNOTATION, RELEASE_ANNOTATION,
   accessReview, collectionPath, objectPath, poolTemplatePatch, resizedMachineTemplate, rightText, templateSize, validSize
 } from '../lib/objects';
@@ -20,7 +19,10 @@ import {
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
 import { nodeImagePlan } from '../lib/nodeimage';
-import { credentialState, recordTokenPatch, recordedToken, renewedIdentity } from '../lib/credential';
+import {
+  credentialState, makeIdentity, recordIdentityPatch, recordedIdentity, renewedIdentity
+} from '../lib/credential';
+import { deleteCalls, requestOptions } from '../lib/request';
 import {
   CATALOG_PATH, catalogLabel, componentText, currentLineage, knownReleases, notOfferedGroups, pickedRelease, withdrawnReason
 } from '../lib/catalog';
@@ -90,6 +92,7 @@ export default {
       // The provider's credential: null until read (lib/credential.ts)
       credential:         null,
       credentialFor:      '',
+      credentialToken:    null,
       credentialNote:     '',
       cluster:            null,
       notFound:           false,
@@ -1029,16 +1032,10 @@ export default {
   },
 
   methods: {
+    // Every request of the page: a 401 from the workload cluster or from Harvester must not log the user out,
+    // which would delete the token the session runs on (lib/request.ts)
     request(method, url, data, contentType) {
-      const opt = {
-        url, method, headers: { 'content-type': contentType || 'application/json' }
-      };
-
-      if (data) {
-        opt.data = data;
-      }
-
-      return this.$store.dispatch('management/request', opt);
+      return this.$store.dispatch('management/request', requestOptions(method, url, data, contentType));
     },
 
     mgmt(method, path, data, contentType) {
@@ -1137,8 +1134,9 @@ export default {
     },
 
     /**
-     * When does the credential of the Harvester provider expire? The HarvesterCluster names the token; Rancher
-     * says when it expires. The Secret itself is not read: a tenant may not. Never fails the page.
+     * When does the credential of the Harvester provider expire? The HarvesterCluster says it (what Rancher stated
+     * when the identity was made), or names the token, whose expiry Rancher shows. The Secret itself is not read: a
+     * tenant may not. Rancher is only ever asked with GET here, and never fails the page.
      */
     async loadCredential() {
       const ref = this.infra?.spec?.identitySecret;
@@ -1146,23 +1144,26 @@ export default {
       if (!ref?.name) {
         return;
       }
-      const token = recordedToken(this.infra);
-      const key = `${ ref.name }/${ token?.name || '' }`;
+      const id = recordedIdentity(this.infra);
+      const key = `${ ref.name }/${ id.token?.name || '' }/${ id.expiresAt }`;
 
       if (key === this.credentialFor && this.credential && this.credential.state !== 'unknown') {
+        this.credential = credentialState(id.token, id.expiresAt ? { expiresAt: id.expiresAt } : this.credentialToken);
+
         return;
       }
       this.credentialFor = key;
-      let tokenObject = null;
+      let tokenObject = id.expiresAt ? { expiresAt: id.expiresAt } : null;
 
-      if (token?.name) {
+      if (!tokenObject && id.tokenPath) {
         try {
-          tokenObject = await this.request('get', `/v3/tokens/${ token.name }`);
+          tokenObject = await this.request('get', id.tokenPath);
         } catch (e) {
           tokenObject = null;
         }
       }
-      this.credential = credentialState(token, tokenObject);
+      this.credentialToken = tokenObject;
+      this.credential = credentialState(id.token, tokenObject);
     },
 
     /**
@@ -1187,11 +1188,9 @@ export default {
         if (!harvester) {
           throw new Error(this.t('elemental3.credential.noHarvester'));
         }
-        const kubeconfig = await harvester.generateKubeConfig();
+        const identity = await makeIdentity(harvester, (url, data) => this.request('post', url, data));
+        const kubeconfig = identity.kubeconfig;
 
-        if (!kubeconfig) {
-          throw new Error('empty kubeconfig');
-        }
         try {
           await this.mgmt('delete', path);
         } catch (e) {
@@ -1221,7 +1220,7 @@ export default {
           throw new Error(this.t('elemental3.credential.createFailed', { error: errorText(last) }, true));
         }
         try {
-          this.infra = await this.mgmt('patch', objectPath(API.infraCluster, this.namespace, this.infra.metadata.name), recordTokenPatch(kubeconfig), 'application/merge-patch+json');
+          this.infra = await this.mgmt('patch', objectPath(API.infraCluster, this.namespace, this.infra.metadata.name), recordIdentityPatch(identity), 'application/merge-patch+json');
         } catch (e) {
           this.credentialNote = this.t('elemental3.credential.notRecorded', { error: errorText(e) }, true);
         }
@@ -2298,25 +2297,78 @@ export default {
       return controlPlaneReplaceGuard(this.machines, this.controlPlane, name);
     },
 
+    /**
+     * Delete, confirmed. The writes are exactly those of deleteCalls (lib/request.ts): LoadBalancer Services of the
+     * cluster first (with Harvester as its cloud provider), then the Cluster, then the cloud provider's service
+     * account on Harvester. Nothing here touches a Rancher token or the user's session.
+     */
     async deleteCluster() {
       this.busy = 'delete';
       this.actionError = '';
       try {
-        // The service account Harvester made for the cloud provider goes with the cluster, as in Rancher's own delete.
-        // Read before the delete; removed after it; a failure here does not fail the delete.
-        const cloud = this.controlPlane?.spec?.serverConfig?.cloudProviderName === 'harvester';
-        const vmNamespace = this.infra?.spec?.targetNamespace;
-        const harvester = this.harvesterId();
+        const cloudProvider = this.controlPlane?.spec?.serverConfig?.cloudProviderName === 'harvester';
+        const workloadClusterId = cloudProvider && this.rancherReady ? this.rancherCluster?.id || '' : '';
+        let services = [];
 
-        await this.mgmt('delete', objectPath(API.cluster, this.namespace, this.name));
-        if (cloud && vmNamespace && harvester) {
+        if (workloadClusterId) {
           try {
-            await this.request('delete', cloudServiceAccountPath(harvester, vmNamespace, this.name));
+            services = (await this.request('get', `/k8s/clusters/${ workloadClusterId }/api/v1/services`))?.items || [];
           } catch (e) {
-            this.actionError = this.t('elemental3.detail.cloudAccountLeft', {
-              name: this.name, namespace: vmNamespace, error: errorText(e)
-            }, true);
+            services = [];
           }
+        }
+        const calls = deleteCalls({
+          clusterPath:        `${ MGMT_API }${ objectPath(API.cluster, this.namespace, this.name) }`,
+          cloudProvider,
+          workloadClusterId,
+          services,
+          harvesterClusterId: this.harvesterId(),
+          vmNamespace:        this.infra?.spec?.targetNamespace,
+          clusterName:        this.name,
+        });
+        const notes = [];
+        const lbs = calls.filter((c) => c.what === 'service');
+
+        for (const c of lbs) {
+          try {
+            await this.request('delete', c.url);
+          } catch (e) {
+            notes.push(this.t('elemental3.detail.serviceLeft', { url: c.url.split('/namespaces/')[1], error: errorText(e) }, true));
+          }
+        }
+        // The cloud provider removes a Service's load balancer on Harvester before the Service goes: wait for that, briefly
+        for (let i = 0; lbs.length && i < 30; i++) {
+          let left = lbs.length;
+
+          try {
+            const now = (await this.request('get', `/k8s/clusters/${ workloadClusterId }/api/v1/services`))?.items || [];
+
+            left = lbs.filter((c) => now.some((sv) => c.url.endsWith(`/namespaces/${ sv.metadata?.namespace }/services/${ sv.metadata?.name }`))).length;
+          } catch (e) {
+            break;
+          }
+          if (!left) {
+            break;
+          }
+          if (i === 29) {
+            notes.push(this.t('elemental3.detail.loadBalancersMayStay', { count: left }, true));
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+        for (const c of calls.filter((x) => x.what !== 'service')) {
+          try {
+            await this.request('delete', c.url);
+          } catch (e) {
+            if (!c.bestEffort) {
+              throw e;
+            }
+            notes.push(this.t('elemental3.detail.cloudAccountLeft', {
+              name: this.name, namespace: this.infra?.spec?.targetNamespace, error: errorText(e)
+            }, true));
+          }
+        }
+        if (notes.length) {
+          this.actionError = notes.join(' ');
         }
         this.confirmDelete = false;
         await this.load();

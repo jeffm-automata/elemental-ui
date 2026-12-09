@@ -126,6 +126,8 @@ elemental3:
     delete: Delete
     deleteConfirm: 'Delete cluster {name} and its machines?'
     deleteFailed: 'Deleting the cluster failed: {error}'
+    serviceLeft: 'The load balancer Service {url} could not be deleted before the cluster ({error}); its load balancer may stay on Harvester.'
+    loadBalancersMayStay: '{count, plural, =1 {One load balancer Service was} other {# load balancer Services were}} still there after a minute; the cluster is deleted all the same, and {count, plural, =1 {its load balancer} other {their load balancers}} may stay on Harvester (named after the cluster).'
     cloudAccountLeft: 'The cluster is being deleted. The service account {namespace}/{name} that Harvester made for its cloud provider could not be removed ({error}); a Harvester administrator can delete it.'
     deleting: 'The cluster is being deleted. Cluster API removes the machines; this page goes empty when it is gone.'
     notFound: 'There is no cluster {name} in namespace {namespace}, or it was deleted.'

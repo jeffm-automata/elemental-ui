@@ -1,7 +1,8 @@
 import {
   API, IMPORT_LABEL, READ_API, accessReview, buildObjects, collectionPath, defaultValues, isIPv4, names, objectPath, rightText, validate, WizardValues,
   poolTemplatePatch, resizedMachineTemplate, templateSize, validSize,
-  CLOUD_CONFIG_PATH, CLOUD_SECRET_NAME, ELEMENTAL_REGISTRIES_PATH, IDENTITY_TOKEN_ANNOTATION, RKE2_REGISTRIES_PATH, cloudConfigRequest, cloudConfigText,
+  CLOUD_CONFIG_PATH, CLOUD_SECRET_NAME, ELEMENTAL_REGISTRIES_PATH, IDENTITY_EXPIRES_ANNOTATION, IDENTITY_KUBECONFIG_ANNOTATION, IDENTITY_TOKEN_ANNOTATION,
+  RKE2_REGISTRIES_PATH, cloudConfigRequest, cloudConfigText, identityRecord,
   cloudSecretManifest, cloudServiceAccountPath, identityTokenName, keptRegistries, registriesYaml, registryEndpoint
 } from '../objects';
 
@@ -631,5 +632,41 @@ describe('the token of the identity is named on the HarvesterCluster', () => {
   it('writes no annotation for a kubeconfig without a Rancher token', () => {
     expect(identityTokenName('token: eyJhbGciOi.x.y')).toBe('');
     expect(buildObjects(values(), { kubeconfig: 'KUBECONFIG' }).find((o) => o.key === 'infraCluster')?.object.metadata.annotations).toBeUndefined();
+  });
+
+  // First lab run of 0.7.14: a cluster made by the form had no annotation. Rancher 2.12 and later spell the tokens
+  // of the kubeconfigs they make ext/<name>:<secret>, which 0.7.14 did not read as a token.
+  it('reads the token name in both spellings, and never anything else', () => {
+    expect(identityTokenName('    token: "kubeconfig-u-abcde12345:secret"')).toBe('kubeconfig-u-abcde12345');
+    expect(identityTokenName('    token: ext/kubeconfig-x7k2p-tkn9q:secret')).toBe('ext/kubeconfig-x7k2p-tkn9q');
+    expect(identityTokenName('    token: other/kubeconfig-x7k2p:secret')).toBe('');
+    expect(identityTokenName('    token: ext/../v3/tokens:secret')).toBe('');
+    expect(identityTokenName('')).toBe('');
+  });
+
+  it('writes what Rancher said about the identity when it made it: the name of the kubeconfig object and when it expires', () => {
+    const KCX = 'users:\n- user:\n    token: ext/kubeconfig-x7k2p-tkn9q:not-a-real-token-value\n';
+    const objects = buildObjects(values(), {
+      kubeconfig: KCX, identity: { name: 'kubeconfig-x7k2p', expiresAt: '2027-01-08T12:37:12Z' }, clusterUid: 'uid-1'
+    });
+
+    expect(objects.find((o) => o.key === 'infraCluster')?.object.metadata.annotations).toStrictEqual({
+      [IDENTITY_TOKEN_ANNOTATION]: 'ext/kubeconfig-x7k2p-tkn9q', [IDENTITY_KUBECONFIG_ANNOTATION]: 'kubeconfig-x7k2p', [IDENTITY_EXPIRES_ANNOTATION]: '2027-01-08T12:37:12Z'
+    });
+    expect(JSON.stringify(objects.filter((o) => o.key !== 'identity'))).not.toContain('not-a-real-token-value');
+  });
+
+  it('computes the expiry of a kubeconfig object from its creation time and its lifetime in seconds', () => {
+    expect(identityRecord({
+      metadata: { name: 'k1', creationTimestamp: '2026-12-09T12:37:12Z' }, spec: { ttl: 2592000 }, status: { value: 'KC' }
+    })).toStrictEqual({
+      kubeconfig: 'KC', name: 'k1', expiresAt: '2027-01-08T12:37:12Z'
+    });
+    expect(identityRecord({
+      metadata: { name: 'k1', creationTimestamp: '2026-12-09T12:37:12Z' }, spec: {}, status: { value: 'KC' }
+    }).expiresAt).toBe('');
+    expect(identityRecord(null)).toStrictEqual({
+      kubeconfig: '', name: '', expiresAt: ''
+    });
   });
 });

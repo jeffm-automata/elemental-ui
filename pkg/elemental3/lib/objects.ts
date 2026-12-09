@@ -132,6 +132,8 @@ export interface RegistryValues {
 export interface BuildOptions {
   /** Harvester kubeconfig for the identity Secret */
   kubeconfig: string;
+  /** What Rancher said about the identity when it made it (name of the Kubeconfig object, expiry); optional */
+  identity?: { name?: string; expiresAt?: string };
   /** UID of the created Cluster: makes the identity Secret an owned object so it is deleted with the cluster */
   clusterUid?: string;
   /**
@@ -143,12 +145,63 @@ export interface BuildOptions {
 
 /** On the HarvesterCluster: the name of the Rancher token its identity Secret holds (0.7.14). Not a secret. */
 export const IDENTITY_TOKEN_ANNOTATION = 'elemental.suse.com/identity-token';
+/** On the HarvesterCluster: the name of the Rancher Kubeconfig object the identity was made as (0.7.15). Not a secret. */
+export const IDENTITY_KUBECONFIG_ANNOTATION = 'elemental.suse.com/identity-kubeconfig';
+/** On the HarvesterCluster: when the identity expires, as Rancher said when it was made (0.7.15). */
+export const IDENTITY_EXPIRES_ANNOTATION = 'elemental.suse.com/identity-expires';
 
-/** Name of the Rancher token in a kubeconfig ('token: <name>:<secret>'); '' when it holds none. */
+/**
+ * Name of the Rancher token in a kubeconfig; '' when it holds none. Two spellings: 'token: <name>:<secret>' (the
+ * tokens of Rancher's v3 API) and 'token: ext/<name>:<secret>' (the tokens of the kubeconfigs Rancher 2.12 and later
+ * make; 0.7.14 did not know this one, so a cluster made by the form got no annotation). The prefix is kept in the name.
+ */
 export function identityTokenName(kubeconfig: string): string {
   const token = (/^\s*token:\s*["']?([^\s"']+)/m.exec(`${ kubeconfig || '' }`) || [])[1] || '';
+  const m = /^((?:ext\/)?[a-z0-9][-a-z0-9.]*):[^\s]+$/i.exec(token);
 
-  return /^[a-z0-9][-a-z0-9]*:[^\s]+$/i.test(token) ? token.split(':')[0] : '';
+  return m ? m[1] : '';
+}
+
+/** What is known about an identity when it is made: the kubeconfig text, and what Rancher says about its lifetime. */
+export interface IdentityRecord {
+  kubeconfig: string;
+  /** Name of the Rancher Kubeconfig object; '' when the kubeconfig was not made as one */
+  name: string;
+  /** ISO time; '' when Rancher states no lifetime */
+  expiresAt: string;
+}
+
+/**
+ * The record of a Kubeconfig object Rancher has just made (POST ext.cattle.io.kubeconfig; the call Rancher's own
+ * "Download KubeConfig" makes): the text is status.value, and it expires spec.ttl seconds after it was created.
+ */
+export function identityRecord(saved: any): IdentityRecord {
+  const ttl = Number(saved?.spec?.ttl);
+  const created = new Date(`${ saved?.metadata?.creationTimestamp || '' }`).getTime();
+
+  return {
+    kubeconfig: `${ saved?.status?.value || '' }`,
+    name:       `${ saved?.metadata?.name || '' }`,
+    expiresAt:  ttl > 0 && !Number.isNaN(created) ? new Date(created + ttl * 1000).toISOString().replace(/\.\d+Z$/, 'Z') : '',
+  };
+}
+
+/** The annotations that describe an identity on its HarvesterCluster. Names and a time; nothing secret. */
+export function identityAnnotations(id: IdentityRecord): Record<string, string> {
+  const out: Record<string, string> = {};
+  const token = identityTokenName(id.kubeconfig);
+
+  if (token) {
+    out[IDENTITY_TOKEN_ANNOTATION] = token;
+  }
+  if (id.name) {
+    out[IDENTITY_KUBECONFIG_ANNOTATION] = id.name;
+  }
+  if (id.expiresAt) {
+    out[IDENTITY_EXPIRES_ANNOTATION] = id.expiresAt;
+  }
+
+  return out;
 }
 
 /** Where RKE2's Harvester charts look for their credential on a node (the path Rancher's provisioning writes too). */
@@ -667,12 +720,14 @@ export function buildObjects(v: WizardValues, opts: BuildOptions): WizardObject[
 
   // The name (never the secret part) of the Rancher token in the identity: the cluster page reads the token's
   // expiry from Rancher with it. A tenant may create and delete Secrets on the management cluster but not read them.
-  const tokenName = identityTokenName(opts.kubeconfig);
+  const identityNotes = identityAnnotations({
+    kubeconfig: opts.kubeconfig, name: opts.identity?.name || '', expiresAt: opts.identity?.expiresAt || ''
+  });
   const infraCluster = {
     apiVersion: `${ API.infraCluster.group }/${ API.infraCluster.version }`,
     kind:       API.infraCluster.kind,
     metadata:   {
-      name: n.infraCluster, namespace: ns, labels, ...(tokenName ? { annotations: { [IDENTITY_TOKEN_ANNOTATION]: tokenName } } : {})
+      name: n.infraCluster, namespace: ns, labels, ...(Object.keys(identityNotes).length ? { annotations: identityNotes } : {})
     },
     spec: infraSpec,
   };

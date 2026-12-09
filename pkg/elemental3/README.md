@@ -331,3 +331,18 @@ alone was treated as unverified and no origin was recorded.
 - **Credential.** A tenant may create and delete Secrets on the management cluster but not read or patch them. The
   token's name is written on the HarvesterCluster (`elemental.suse.com/identity-token`) and its expiry is read from
   Rancher; "Renew the credential" deletes the identity Secret and creates it again.
+
+## Requests never end the session; the delete in the open (0.7.15)
+
+- **Every request of the extension is sent with `redirectUnauthorized: false`** (`lib/request.ts`). Rancher's store
+  answers any 401 by logging the user out, and a logout deletes the token the session runs on. The extension asks
+  other clusters through Rancher (a workload cluster that is being created or deleted, Harvester); a 401 from one of
+  them is an error of that request, not the end of the user's session.
+- **What Delete writes** is one function, `deleteCalls`: the cluster's LoadBalancer Services first (with Harvester as
+  cloud provider, so that the cloud provider removes their load balancers while it still runs), the Cluster, and the
+  cloud provider's service account on Harvester. It never touches a Rancher token, a kubeconfig object or a Secret,
+  whatever the cluster's annotations say, and refuses to build a call that would.
+- **The identity is made as a Rancher Kubeconfig object** (what "Download KubeConfig" does). Its name and its expiry
+  are written on the HarvesterCluster (`elemental.suse.com/identity-kubeconfig`, `identity-expires`), so the page shows
+  the expiry without asking Rancher. The token's name is recorded in both spellings (`name` and `ext/name`): 0.7.14 did
+  not know the second and wrote no annotation for a cluster made by the form.

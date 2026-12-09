@@ -1,7 +1,7 @@
 import {
-  credentialState, identityToken, recordTokenPatch, recordedToken, renewedIdentity
+  KUBECONFIG_COLLECTION, credentialState, identityToken, kubeconfigRequest, makeIdentity, recordIdentityPatch, recordedIdentity, recordedToken, renewedIdentity
 } from '../credential';
-import { IDENTITY_TOKEN_ANNOTATION } from '../objects';
+import { IDENTITY_EXPIRES_ANNOTATION, IDENTITY_KUBECONFIG_ANNOTATION, IDENTITY_TOKEN_ANNOTATION } from '../objects';
 
 const KUBECONFIG = `apiVersion: v1
 kind: Config
@@ -87,10 +87,86 @@ describe('the credential of the Harvester provider', () => {
     expect(renewedIdentity('s', 'ns', 'K', null).metadata.ownerReferences).toBeUndefined();
   });
 
-  it('records the new token by name on the HarvesterCluster; the patch carries nothing of its secret part', () => {
-    const patch = recordTokenPatch(KUBECONFIG);
+  it('records a renewed identity on the HarvesterCluster: names and a time, nothing of the secret part; what the new one does not give is removed', () => {
+    const patch = recordIdentityPatch({
+      kubeconfig: KUBECONFIG, name: 'kubeconfig-x7k2p', expiresAt: '2027-01-08T12:37:12Z'
+    });
 
-    expect(patch).toStrictEqual({ metadata: { annotations: { [IDENTITY_TOKEN_ANNOTATION]: 'kubeconfig-u-abcde12345' } } });
+    expect(patch).toStrictEqual({
+      metadata: {
+        annotations: {
+          [IDENTITY_TOKEN_ANNOTATION]: 'kubeconfig-u-abcde12345', [IDENTITY_KUBECONFIG_ANNOTATION]: 'kubeconfig-x7k2p', [IDENTITY_EXPIRES_ANNOTATION]: '2027-01-08T12:37:12Z'
+        }
+      }
+    });
     expect(JSON.stringify(patch)).not.toContain('not-a-real-token-value');
+    expect(recordIdentityPatch({
+      kubeconfig: 'no token', name: '', expiresAt: ''
+    }).metadata.annotations).toStrictEqual({
+      [IDENTITY_TOKEN_ANNOTATION]: null, [IDENTITY_KUBECONFIG_ANNOTATION]: null, [IDENTITY_EXPIRES_ANNOTATION]: null
+    });
+  });
+
+  // First run of 0.7.14 in the lab: the HarvesterCluster of a cluster made by the form had no annotation. Rancher
+  // makes kubeconfigs as objects of their own now, and their tokens are spelled ext/<name>:<secret>.
+  it('makes the identity as a Rancher Kubeconfig object and takes its name and its expiry from the answer', async() => {
+    const sent: any[] = [];
+    const post = async(url: string, data: any) => {
+      sent.push([url, data]);
+
+      return {
+        metadata: { name: 'kubeconfig-x7k2p', creationTimestamp: '2026-12-09T12:37:12Z' }, spec: { clusters: ['c-kwbv5'], ttl: 2592000 }, status: { value: 'users:\n- user:\n    token: ext/kubeconfig-x7k2p-tkn9q:not-a-real-secret\n' }
+      };
+    };
+    const id = await makeIdentity({ id: 'c-kwbv5', generateKubeConfig: () => Promise.reject(new Error('not used')) }, post);
+
+    expect(sent).toStrictEqual([[KUBECONFIG_COLLECTION, kubeconfigRequest('c-kwbv5')]]);
+    expect(kubeconfigRequest('c-kwbv5')).toStrictEqual({ type: 'ext.cattle.io.kubeconfig', spec: { clusters: ['c-kwbv5'], includeDefaultEntry: false } });
+    expect(id).toStrictEqual({
+      kubeconfig: 'users:\n- user:\n    token: ext/kubeconfig-x7k2p-tkn9q:not-a-real-secret\n', name: 'kubeconfig-x7k2p', expiresAt: '2027-01-08T12:37:12Z'
+    });
+  });
+
+  it('falls back to the own kubeconfig of the cluster where Rancher has no Kubeconfig objects; then only the text is known', async() => {
+    const id = await makeIdentity({ id: 'c-kwbv5', generateKubeConfig: () => Promise.resolve(KUBECONFIG) }, () => Promise.reject(new Error('404')));
+
+    expect(id).toStrictEqual({
+      kubeconfig: KUBECONFIG, name: '', expiresAt: ''
+    });
+    await expect(makeIdentity({ id: 'c', generateKubeConfig: () => Promise.resolve('') }, () => Promise.reject(new Error('404')))).rejects.toThrow('empty kubeconfig');
+  });
+
+  it('reads the expiry from the cluster itself when it is recorded, and asks Rancher only otherwise; the path it asks is a read of one token', () => {
+    const withExpiry = {
+      metadata: {
+        annotations: {
+          [IDENTITY_TOKEN_ANNOTATION]: 'ext/kubeconfig-x7k2p-tkn9q', [IDENTITY_KUBECONFIG_ANNOTATION]: 'kubeconfig-x7k2p', [IDENTITY_EXPIRES_ANNOTATION]: '2027-01-08T12:37:12Z'
+        }
+      }
+    };
+    const id = recordedIdentity(withExpiry);
+
+    expect(id).toStrictEqual({
+      token: {
+        name: 'ext/kubeconfig-x7k2p-tkn9q', server: '', throughRancher: true
+      },
+      kubeconfig: 'kubeconfig-x7k2p',
+      expiresAt:  '2027-01-08T12:37:12Z',
+      tokenPath:  '/v1/ext.cattle.io.tokens/kubeconfig-x7k2p-tkn9q'
+    });
+    expect(credentialState(id.token, { expiresAt: id.expiresAt }, NOW)).toMatchObject({ state: 'valid', daysLeft: 30 });
+    expect(recordedIdentity({ metadata: { annotations: { [IDENTITY_TOKEN_ANNOTATION]: 'kubeconfig-u-abcde12345' } } }).tokenPath).toBe('/v3/tokens/kubeconfig-u-abcde12345');
+    expect(recordedIdentity({ metadata: { annotations: { [IDENTITY_EXPIRES_ANNOTATION]: 'not a time' } } })).toStrictEqual({
+      token: null, kubeconfig: '', expiresAt: '', tokenPath: ''
+    });
+    // A name that could leave the collection is not asked for at all
+    expect(recordedIdentity({ metadata: { annotations: { [IDENTITY_TOKEN_ANNOTATION]: '../v1/logout' } } }).tokenPath).toBe('');
+    expect(recordedIdentity({ metadata: { annotations: { [IDENTITY_TOKEN_ANNOTATION]: 'a/b' } } }).tokenPath).toBe('');
+    expect(recordedIdentity(null).tokenPath).toBe('');
+  });
+
+  it('an expiry recorded on the cluster is enough: no token has to be named', () => {
+    expect(credentialState(null, { expiresAt: '2026-12-12T16:12:29Z' }, NOW)).toMatchObject({ state: 'expiring', daysLeft: 3 });
+    expect(credentialState(TOKEN, { status: { expiresAt: '2026-12-09T11:59:59Z', expired: true } }, NOW).state).toBe('expired');
   });
 });
