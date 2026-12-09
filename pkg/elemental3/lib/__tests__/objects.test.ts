@@ -1,7 +1,7 @@
 import {
   API, IMPORT_LABEL, READ_API, accessReview, buildObjects, collectionPath, defaultValues, isIPv4, names, objectPath, rightText, validate, WizardValues,
   poolTemplatePatch, resizedMachineTemplate, templateSize, validSize,
-  CLOUD_CONFIG_PATH, cloudConfigRequest, cloudConfigText, privateRegistries, registryEndpoint
+  CLOUD_CONFIG_PATH, cloudConfigRequest, cloudConfigText, cloudServiceAccountPath, privateRegistries, registryEndpoint
 } from '../objects';
 
 function values(over: Partial<WizardValues> = {}): WizardValues {
@@ -501,6 +501,10 @@ describe('Harvester cloud provider and CSI driver at create', () => {
         clusterRoleName: 'harvesterhci.io:cloudprovider', namespace: 'tenant', serviceAccountName: 'demo'
       },
     });
+  });
+
+  it('removes that service account with the cluster', () => {
+    expect(cloudServiceAccountPath('c-m-abc', 'tenant', 'demo')).toBe('/k8s/clusters/c-m-abc/v1/harvester/serviceaccounts/tenant/demo');
   });
 
   it.each([

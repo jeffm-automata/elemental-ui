@@ -155,6 +155,11 @@ export function cloudConfigRequest(harvesterClusterId: string, clusterName: stri
   };
 }
 
+/** The service account cloudConfigRequest made, to delete with the cluster (the call Rancher's own delete makes). */
+export function cloudServiceAccountPath(harvesterClusterId: string, vmNamespace: string, clusterName: string): string {
+  return `/k8s/clusters/${ harvesterClusterId }/v1/harvester/serviceaccounts/${ vmNamespace }/${ clusterName }`;
+}
+
 /** The answer of cloudConfigRequest is the kubeconfig as a JSON string (sometimes with escaped newlines). */
 export function cloudConfigText(answer: any): string {
   let text = typeof answer === 'string' ? answer : `${ answer?.data ?? '' }`;

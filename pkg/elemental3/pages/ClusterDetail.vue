@@ -6,6 +6,7 @@ import LabeledSelect from '@shell/components/form/LabeledSelect';
 import { Banner } from '@components/Banner';
 import { MANAGEMENT } from '@shell/config/types';
 import {
+  cloudServiceAccountPath,
   API, READ_API, ACCESS_REVIEW_PATH, CLUSTER_NAME_LABEL, HARVESTER_CLUSTER_ANNOTATION, RELEASE_ANNOTATION,
   accessReview, collectionPath, objectPath, poolTemplatePatch, resizedMachineTemplate, rightText, templateSize, validSize
 } from '../lib/objects';
@@ -2270,7 +2271,22 @@ export default {
       this.busy = 'delete';
       this.actionError = '';
       try {
+        // The service account Harvester made for the cloud provider goes with the cluster, as in Rancher's own delete.
+        // Read before the delete; removed after it; a failure here does not fail the delete.
+        const cloud = this.controlPlane?.spec?.serverConfig?.cloudProviderName === 'harvester';
+        const vmNamespace = this.infra?.spec?.targetNamespace;
+        const harvester = this.harvesterId();
+
         await this.mgmt('delete', objectPath(API.cluster, this.namespace, this.name));
+        if (cloud && vmNamespace && harvester) {
+          try {
+            await this.request('delete', cloudServiceAccountPath(harvester, vmNamespace, this.name));
+          } catch (e) {
+            this.actionError = this.t('elemental3.detail.cloudAccountLeft', {
+              name: this.name, namespace: vmNamespace, error: errorText(e)
+            }, true);
+          }
+        }
         this.confirmDelete = false;
         await this.load();
       } catch (e) {
