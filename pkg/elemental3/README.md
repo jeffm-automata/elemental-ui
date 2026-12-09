@@ -346,3 +346,63 @@ alone was treated as unverified and no origin was recorded.
   are written on the HarvesterCluster (`elemental.suse.com/identity-kubeconfig`, `identity-expires`), so the page shows
   the expiry without asking Rancher. The token's name is recorded in both spellings (`name` and `ext/name`): 0.7.14 did
   not know the second and wrote no annotation for a cluster made by the form.
+
+## Create from a template: clusters made from a ClusterClass (0.7.16)
+
+Unit-tested and built; **not run against a management cluster**: no ClusterClass is installed in the lab yet.
+
+**The switch.** The create form shows a "Template" choice only when it can list at least one ClusterClass that carries
+the label `elemental.suse.com/cluster-class: harvester`, in the namespace `e3p-templates` (published by an administrator)
+or in the namespace the cluster is created in. No class, or no right to list classes: the form is exactly what it was.
+The choice starts at "None (write the objects one by one)". `CLASS_CREATE` in `lib/topology.ts` turns the feature off
+in the code.
+
+**Create.** With a template the form writes ONE Cluster API object, a `Cluster` whose `spec.topology` names the class,
+and the Secrets it needs (identity always; the cloud provider's credential and the registry file when asked for), where
+it writes eight to eleven objects otherwise. The class is `clusterclass/elemental3-harvester.yaml` of the project. That
+the result is the same cluster is checked outside this repository: the unit test `topology-cases` writes the Clusters,
+the project's offline check runs them through Cluster API's own topology code and compares what comes out with
+`buildObjects` (0 differences).
+
+**A template pins values.** A template is a copy of the class that fixes some values: a variable that allows one value
+only (`enum` with one entry), or a variable that is gone. The form does not ask for what the template decides and says
+what that is. A template that fixes the node image must name the Kubernetes version the image contains (annotation
+`elemental.suse.com/kubernetes-version` on the class, or `spec.kubernetesVersions` with one entry). A template that pins
+the cloud provider to `harvester` must do it by value, not by removing the variable: the form has to know that it must
+make the credential. A class that requires a variable this form does not know cannot be used from the form.
+
+**The cluster page on such a cluster.** Cluster API's topology controller owns every object but the Cluster and puts
+a direct change back. So every write of the page is one JSON patch of the Cluster that replaces `spec.topology` after
+a test of the `resourceVersion` that was read:
+
+| Action | On a cluster made from a template |
+|---|---|
+| Scale a pool or the control plane | `replicas` in the topology |
+| Machine size of a pool | the pool's own value of the variable `workerMachine` |
+| Automatic replacement on/off, minutes | `healthCheck` of the pool (the MachineHealthCheck is the controller's) |
+| Node labels of a pool | the pool's own value of the variable `workerLabels` |
+| Rotate certificates | variable `certificateRotation` (control plane), `rollout.after` of each pool |
+| Snapshot schedule, S3 target, CA | variable `etcdSnapshots` |
+| Identity renewal | the Secret as before; what is recorded about it goes on the Cluster, not the HarvesterCluster |
+| Replace a machine, delete, restore, upgrade in place | unchanged |
+
+**Not offered there, and the page says why: "Start new worker machines at release X".** On other clusters the page
+edits the image name inside the machine template after an upgrade in place. On a cluster made from a template the
+templates belong to the controller: it would answer an edited template by making a new one from the variables, which
+name the old image, and replacing the pool's machines with it. The page shows a note instead: new machines start from
+the image the cluster was created with and are brought to the release after they join.
+
+**Upgrade by replacing every machine.** A choice beside the Upgrade button, on these clusters only. The page checks
+that the release has a node image on this Harvester and that the catalog knows its Kubernetes version, that nothing
+else is upgrading or replacing nodes, that the target is not below what any node runs, and that Cluster API will
+accept the step from the version the Cluster records (after upgrades in place that is older than what runs; a step of
+two minor versions is refused and the page says so). It then asks the cluster, in a dry run, whether its Lifecycle Manager keeps
+`upgradeStrategy` (one that does not know the field would upgrade in place while Cluster API replaces the machines;
+the API server drops an unknown field without an error). Then two writes, in this order: the Release with
+`upgradeStrategy: Replace` (the Lifecycle Manager then makes no upgrade plans and waits for the nodes), and one patch
+of the Cluster that changes `version`, the variable `image` and the release annotation together. Cluster API replaces
+the control plane first, then the pools. If the second write fails the page says that the Release is written and no
+machine is being replaced. An upgrade in place is not started on these clusters while machines are being replaced, and
+it names `upgradeStrategy: InPlace` so that a Release left at `Replace` does not stay that way.
+
+Not built: a view that upgrades several clusters in one action (design in the project's `design/clusterclass.md`).

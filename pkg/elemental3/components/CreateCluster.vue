@@ -20,6 +20,9 @@ import { CATALOG_PATH, catalogOptions } from '../lib/catalog';
 import { manifestRef } from '../lib/release';
 import { requestOptions } from '../lib/request';
 import { makeIdentity } from '../lib/credential';
+import {
+  CLASS_API, CLASS_CREATE, TEMPLATE_NAMESPACE, buildClassObjects, classOptions, fixedField, needsCloudConfig, withFixedValues
+} from '../lib/topology';
 
 const MGMT_API = '/k8s/clusters/local';
 const PLACEHOLDER_UID = '00000000-0000-0000-0000-000000000000';
@@ -122,13 +125,17 @@ export default {
       harvester:          {
         loading: false, namespaces: [], images: [], networks: [], keyPairs: []
       },
-      harvesterError:    '',
+      harvesterError:     '',
       // Whether the user's Harvester account may create and delete load balancers in the VM namespace:
       // allowed, denied or unknown (the question could not be asked)
-      lbRight:           'unknown',
+      lbRight:            'unknown',
       // Until the user edits a worker size, a new worker pool takes the control plane sizes
-      workerSizesEdited: false,
-      errors:            [],
+      workerSizesEdited:  false,
+      // Create from a template: the ClusterClasses that could be listed (namespace -> classes), and the chosen one ('' = none:
+      // the objects are written one by one, as before)
+      classesByNamespace: {},
+      templateKey:        '',
+      errors:             [],
     };
   },
 
@@ -235,6 +242,60 @@ export default {
       return keyPairOptions(this.harvester.keyPairs, this.form.vmNamespace);
     },
 
+    /** The templates on offer for the chosen namespace; [] when the switch is off or no class can be listed */
+    templates() {
+      if (!CLASS_CREATE) {
+        return [];
+      }
+      const all = [...(this.classesByNamespace[TEMPLATE_NAMESPACE] || []), ...(this.form.namespace === TEMPLATE_NAMESPACE ? [] : this.classesByNamespace[this.form.namespace] || [])];
+
+      return classOptions(all, this.form.namespace);
+    },
+
+    templateOptions() {
+      return [{ label: this.t('elemental3.template.none'), value: '' }, ...this.templates.map((o) => ({ label: o.namespace === this.form.namespace ? this.t('elemental3.template.own', { title: o.title }, true) : o.title, value: o.key }))];
+    },
+
+    /** The chosen template; null when the objects are written one by one */
+    template() {
+      return this.templates.find((o) => o.key === this.templateKey) || null;
+    },
+
+    templateProblems() {
+      return (this.template?.problems || []).map((p) => this.t(`elemental3.template.unusable.${ p.code }`, p.params || {}, true));
+    },
+
+    /** What the template decides, as the names of the form's fields, for the note under the choice */
+    templateFixes() {
+      if (!this.template) {
+        return [];
+      }
+      const names = {
+        vmNamespace: 'vmNamespace', image: 'release', network: 'network', sshKeyPair: 'sshKeyPair', cpu: 'cpu', memory: 'memory', disk: 'disk'
+      };
+
+      return Object.keys(this.template.fixed).map((field) => {
+        const f = this.template.fixed[field];
+        const [a, b] = field.split('.');
+        let label;
+
+        if (b) {
+          label = `${ this.t(`elemental3.sections.${ a }`) }: ${ this.t(`elemental3.fields.${ names[b] }`) }`;
+        } else if (names[a]) {
+          label = this.t(`elemental3.fields.${ names[a] }`);
+        } else {
+          label = this.t(`elemental3.template.field.${ a }`);
+        }
+
+        return f.known && typeof f.value !== 'object' ? `${ label } = ${ f.value }` : label;
+      });
+    },
+
+    /** The values that are written: the form's, with what the template fixes to a known value */
+    effective() {
+      return withFixedValues(this.form, this.template);
+    },
+
     validationErrors() {
       const labels = {
         name:                this.t('elemental3.fields.name'),
@@ -255,7 +316,15 @@ export default {
         return `${ this.t(`elemental3.sections.${ pool }`) }: ${ this.t(`elemental3.fields.${ f }`) }`;
       };
 
-      return validate(this.form).map((e) => this.t(`elemental3.validation.${ e.code }`, { field: labels[e.field] || poolLabel(e.field), ...(e.params || {}) }));
+      // What the template decides is not the user's to get right
+      // A template that fixes the Kubernetes version and leaves the image open: the chosen image must contain that version
+      const mismatch = this.template?.version && !this.fixed('image') && this.release?.kubernetesVersion && this.release.kubernetesVersion !== this.template.version ? [this.t('elemental3.template.versionMismatch', { version: this.template.version, image: this.release.kubernetesVersion }, true)] : [];
+
+      return [
+        ...this.templateProblems,
+        ...mismatch,
+        ...validate(this.effective).filter((e) => !fixedField(this.template, e.field)).map((e) => this.t(`elemental3.validation.${ e.code }`, { field: labels[e.field] || poolLabel(e.field), ...(e.params || {}) })),
+      ];
     },
 
     // The prerequisite banner does not block the button: which kinds the user may create in the chosen
@@ -292,6 +361,28 @@ export default {
         Object.assign(this.form.workers, {
           cpu, memory, disk
         });
+      }
+    },
+
+    'form.namespace': {
+      handler(neu) {
+        this.loadClasses(neu);
+      },
+      immediate: true,
+    },
+
+    // A template that is not on offer for the namespace any more is not kept
+    templates(neu) {
+      if (this.templateKey && !neu.some((o) => o.key === this.templateKey)) {
+        this.templateKey = '';
+      }
+    },
+
+    // What the template fixes to a known value is put into the form, so that everything that follows a field
+    // (the key pairs of a namespace, the question about the load balancer) follows the template's value
+    templateKey() {
+      if (this.template) {
+        Object.assign(this.form, withFixedValues(this.form, this.template));
       }
     },
 
@@ -394,8 +485,41 @@ export default {
     },
 
     /** Asks the API server to validate and authorise every object without storing anything. */
+    /**
+     * The ClusterClasses of the template namespace and of the chosen namespace. A namespace that cannot be listed
+     * (no such namespace, no right) has none: the form then simply offers no template from there.
+     */
+    async loadClasses(namespace) {
+      if (!CLASS_CREATE) {
+        return;
+      }
+      for (const ns of [TEMPLATE_NAMESPACE, namespace]) {
+        if (!ns || this.classesByNamespace[ns]) {
+          continue;
+        }
+        let items = [];
+
+        try {
+          items = (await this.request('get', collectionPath(CLASS_API, ns)))?.items || [];
+        } catch (e) {
+          items = [];
+        }
+        this.classesByNamespace = { ...this.classesByNamespace, [ns]: items };
+      }
+    },
+
+    /** Whether the chosen template decides a field: it is then not shown */
+    fixed(field) {
+      return fixedField(this.template, field);
+    },
+
+    /** The objects to write: one Cluster and its Secrets from a template, else the objects one by one */
+    build(opts) {
+      return this.template ? buildClassObjects(this.effective, opts, this.template) : buildObjects(this.form, opts);
+    },
+
     async dryRun() {
-      const objects = buildObjects(this.form, {
+      const objects = this.build({
         kubeconfig: 'dry-run', cloudConfig: 'dry-run', clusterUid: PLACEHOLDER_UID
       });
       const results = await Promise.allSettled(objects.map((o) => this.request('post', `${ collectionPath(o.api, o.object.metadata.namespace) }?dryRun=All`, o.object)));
@@ -466,9 +590,9 @@ export default {
       // cluster form makes). It is asked for before anything is created: without it the option cannot be kept.
       let cloudConfig = '';
 
-      if (this.form.cloudProvider === 'harvester') {
+      if (needsCloudConfig(this.effective, this.template)) {
         try {
-          const req = cloudConfigRequest(this.harvesterClusterId, this.form.name, this.form.vmNamespace);
+          const req = cloudConfigRequest(this.harvesterClusterId, this.form.name, this.effective.vmNamespace);
 
           cloudConfig = cloudConfigText(await this.send('post', req.url, req.data));
           if (!/^\s*apiVersion:/m.test(cloudConfig)) {
@@ -483,7 +607,7 @@ export default {
       }
 
       const created = [];
-      let objects = buildObjects(this.form, {
+      let objects = this.build({
         kubeconfig, cloudConfig, identity
       });
       let current = objects[0];
@@ -493,7 +617,7 @@ export default {
         const cluster = await this.request('post', collectionPath(API.cluster, this.form.namespace), current.object);
 
         created.push(current);
-        objects = buildObjects(this.form, {
+        objects = this.build({
           kubeconfig, cloudConfig, identity, clusterUid: cluster?.metadata?.uid
         });
 
@@ -621,8 +745,53 @@ export default {
         </div>
       </div>
 
-      <h3>{{ t('elemental3.sections.release') }}</h3>
-      <div class="row mb-10">
+      <div
+        v-if="templates.length"
+        class="row mb-10"
+        data-testid="elemental3-template-row"
+      >
+        <div class="col span-8">
+          <LabeledSelect
+            v-model:value="templateKey"
+            :mode="mode"
+            :options="templateOptions"
+            :label="t('elemental3.template.label')"
+            :tooltip="t('elemental3.template.tooltip')"
+            data-testid="elemental3-template"
+          />
+        </div>
+      </div>
+      <Banner
+        v-if="template && templateProblems.length"
+        color="error"
+        data-testid="elemental3-template-unusable"
+      >
+        <div>
+          <p
+            v-for="(m, i) in templateProblems"
+            :key="i"
+            class="mb-0"
+          >
+            {{ m }}
+          </p>
+        </div>
+      </Banner>
+      <p
+        v-if="template && !templateProblems.length"
+        class="text-muted mb-20"
+        data-testid="elemental3-template-note"
+      >
+        {{ t('elemental3.template.note') }}
+        <span v-if="templateFixes.length">{{ t('elemental3.template.fixes', { fields: templateFixes.join(', ') }, true) }}</span>
+      </p>
+
+      <h3 v-if="!(fixed('image') && fixed('kubernetesVersion'))">
+        {{ t('elemental3.sections.release') }}
+      </h3>
+      <div
+        v-if="!fixed('image')"
+        class="row mb-10"
+      >
         <div class="col span-8">
           <LabeledSelect
             v-model:value="releaseKey"
@@ -668,7 +837,10 @@ export default {
 
       <h3>{{ t('elemental3.sections.harvester') }}</h3>
       <div class="row mb-20">
-        <div class="col span-3">
+        <div
+          v-if="!fixed('vmNamespace')"
+          class="col span-3"
+        >
           <LabeledSelect
             v-model:value="form.vmNamespace"
             :mode="mode"
@@ -679,7 +851,10 @@ export default {
             data-testid="elemental3-vm-namespace"
           />
         </div>
-        <div class="col span-3">
+        <div
+          v-if="!fixed('network')"
+          class="col span-3"
+        >
           <LabeledSelect
             v-model:value="form.network"
             :mode="mode"
@@ -690,7 +865,10 @@ export default {
             data-testid="elemental3-network"
           />
         </div>
-        <div class="col span-3">
+        <div
+          v-if="!fixed('sshKeyPair')"
+          class="col span-3"
+        >
           <LabeledSelect
             v-model:value="form.sshKeyPair"
             :mode="mode"
@@ -705,19 +883,22 @@ export default {
       </div>
 
       <p
-        v-if="!fixedAddress"
+        v-if="!fixedAddress && !fixed('endpointMode')"
         class="text-muted mb-10"
         data-testid="elemental3-endpoint-load-balancer"
       >
         {{ t('elemental3.endpoint.loadBalancer') }}
       </p>
       <Banner
-        v-if="lbRight === 'denied' && !fixedAddress"
+        v-if="lbRight === 'denied' && !fixedAddress && !fixed('endpointMode')"
         color="warning"
         data-testid="elemental3-endpoint-denied"
         :label="t('elemental3.endpoint.denied', { namespace: form.vmNamespace })"
       />
-      <div class="row mb-20">
+      <div
+        v-if="!fixed('endpointMode')"
+        class="row mb-20"
+      >
         <div class="col span-6">
           <Checkbox
             v-model:value="fixedAddress"
@@ -760,7 +941,10 @@ export default {
               :data-testid="`elemental3-${ pool }-count`"
             />
           </div>
-          <div class="col span-3">
+          <div
+            v-if="!fixed(`${ pool }.cpu`)"
+            class="col span-3"
+          >
             <UnitInput
               v-model:value="form[pool].cpu"
               suffix="C"
@@ -772,7 +956,10 @@ export default {
               @update:value="sizeEdited(pool)"
             />
           </div>
-          <div class="col span-3">
+          <div
+            v-if="!fixed(`${ pool }.memory`)"
+            class="col span-3"
+          >
             <UnitInput
               v-model:value="form[pool].memory"
               suffix="GiB"
@@ -784,7 +971,10 @@ export default {
               @update:value="sizeEdited(pool)"
             />
           </div>
-          <div class="col span-3">
+          <div
+            v-if="!fixed(`${ pool }.disk`)"
+            class="col span-3"
+          >
             <UnitInput
               v-model:value="form[pool].disk"
               suffix="GiB"
@@ -813,10 +1003,16 @@ export default {
         </div>
       </div>
 
-      <h3 class="mt-20">
+      <h3
+        v-if="!(fixed('cloudProvider') && fixed('registry'))"
+        class="mt-20"
+      >
         {{ t('elemental3.sections.services') }}
       </h3>
-      <div class="row mb-10">
+      <div
+        v-if="!fixed('cloudProvider')"
+        class="row mb-10"
+      >
         <div class="col span-8">
           <Checkbox
             :value="form.cloudProvider === 'harvester'"
@@ -828,7 +1024,10 @@ export default {
           />
         </div>
       </div>
-      <div class="row mb-10">
+      <div
+        v-if="!fixed('registry')"
+        class="row mb-10"
+      >
         <div class="col span-5">
           <LabeledInput
             v-model:value="form.registry.endpoint"
@@ -864,7 +1063,7 @@ export default {
         </div>
       </div>
       <div
-        v-if="form.registry.endpoint"
+        v-if="form.registry.endpoint && !fixed('registry')"
         class="row mb-20"
       >
         <div class="col span-8">

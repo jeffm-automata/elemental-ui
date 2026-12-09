@@ -1,0 +1,709 @@
+{
+ "apiVersion": "cluster.x-k8s.io/v1beta2",
+ "kind": "ClusterClass",
+ "metadata": {
+  "name": "elemental3-harvester",
+  "labels": {
+   "elemental.suse.com/cluster-class": "harvester"
+  },
+  "namespace": "e3p-templates"
+ },
+ "spec": {
+  "infrastructure": {
+   "templateRef": {
+    "apiVersion": "infrastructure.cluster.x-k8s.io/v1beta1",
+    "kind": "HarvesterClusterTemplate",
+    "name": "elemental3-harvester-cluster"
+   },
+   "naming": {
+    "template": "{{ .cluster.name }}"
+   }
+  },
+  "controlPlane": {
+   "naming": {
+    "template": "{{ .cluster.name }}-cp"
+   },
+   "templateRef": {
+    "apiVersion": "controlplane.cluster.x-k8s.io/v1beta2",
+    "kind": "RKE2ControlPlaneTemplate",
+    "name": "elemental3-harvester-control-plane"
+   },
+   "machineInfrastructure": {
+    "templateRef": {
+     "apiVersion": "infrastructure.cluster.x-k8s.io/v1beta1",
+     "kind": "HarvesterMachineTemplate",
+     "name": "elemental3-harvester-control-plane"
+    }
+   }
+  },
+  "workers": {
+   "machineDeployments": [
+    {
+     "class": "workers",
+     "naming": {
+      "template": "{{ .cluster.name }}-{{ .machineDeployment.topologyName }}"
+     },
+     "bootstrap": {
+      "templateRef": {
+       "apiVersion": "bootstrap.cluster.x-k8s.io/v1beta2",
+       "kind": "RKE2ConfigTemplate",
+       "name": "elemental3-harvester-workers"
+      }
+     },
+     "infrastructure": {
+      "templateRef": {
+       "apiVersion": "infrastructure.cluster.x-k8s.io/v1beta1",
+       "kind": "HarvesterMachineTemplate",
+       "name": "elemental3-harvester-workers"
+      }
+     },
+     "healthCheck": {
+      "checks": {
+       "nodeStartupTimeoutSeconds": 1800,
+       "unhealthyNodeConditions": [
+        {
+         "type": "Ready",
+         "status": "False",
+         "timeoutSeconds": 300
+        },
+        {
+         "type": "Ready",
+         "status": "Unknown",
+         "timeoutSeconds": 300
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "variables": [
+   {
+    "name": "vmNamespace",
+    "required": true,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Harvester namespace the virtual machines are created in."
+     }
+    }
+   },
+   {
+    "name": "image",
+    "required": true,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
+      "description": "Harvester image of the Elemental 3 release, as namespace/name. It decides which operating system and which RKE2 a new machine runs; spec.topology.version must name the RKE2 version it contains. Changing it replaces every machine (upgrade by replacement).",
+      "example": "agents/elemental3-1-37-2-32-1"
+     }
+    }
+   },
+   {
+    "name": "network",
+    "required": true,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
+      "description": "Harvester VM network, as namespace/name."
+     }
+    }
+   },
+   {
+    "name": "sshKeyPair",
+    "required": true,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
+      "description": "Harvester KeyPair, as namespace/name (the Harvester provider requires one; it is the only login the node image grants)."
+     }
+    }
+   },
+   {
+    "name": "controlPlaneMachine",
+    "required": false,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "object",
+      "default": {},
+      "description": "Size of each control plane machine.",
+      "properties": {
+       "cpu": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 2,
+        "description": "Virtual CPUs"
+       },
+       "memoryGi": {
+        "type": "integer",
+        "minimum": 2,
+        "default": 4,
+        "description": "Memory in GiB"
+       },
+       "diskGi": {
+        "type": "integer",
+        "minimum": 20,
+        "default": 40,
+        "description": "System disk in GiB"
+       }
+      }
+     }
+    }
+   },
+   {
+    "name": "workerMachine",
+    "required": false,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "object",
+      "default": {},
+      "description": "Size of each worker machine.",
+      "properties": {
+       "cpu": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 2,
+        "description": "Virtual CPUs"
+       },
+       "memoryGi": {
+        "type": "integer",
+        "minimum": 2,
+        "default": 4,
+        "description": "Memory in GiB"
+       },
+       "diskGi": {
+        "type": "integer",
+        "minimum": 20,
+        "default": 40,
+        "description": "System disk in GiB"
+       }
+      }
+     }
+    }
+   },
+   {
+    "name": "controlPlaneEndpoint",
+    "required": false,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "object",
+      "default": {
+       "mode": "loadBalancer",
+       "host": ""
+      },
+      "description": "Who provides the address of the Kubernetes API.",
+      "properties": {
+       "mode": {
+        "type": "string",
+        "enum": [
+         "loadBalancer",
+         "address"
+        ],
+        "default": "loadBalancer",
+        "description": "loadBalancer: a Harvester load balancer that the Harvester provider creates; Harvester assigns the address. address: the address in host, announced by kube-vip on the control plane machines."
+       },
+       "host": {
+        "type": "string",
+        "default": "",
+        "description": "IPv4 address of the API (mode address only)."
+       }
+      },
+      "x-kubernetes-validations": [
+       {
+        "rule": "self.mode != 'address' || self.host.matches('^([0-9]{1,3}[.]){3}[0-9]{1,3}$')",
+        "message": "mode address needs host, an IPv4 address"
+       },
+       {
+        "rule": "self.mode == 'address' || self.host == ''",
+        "message": "host is only used with mode address"
+       },
+       {
+        "rule": "self.mode == oldSelf.mode && self.host == oldSelf.host",
+        "message": "the control plane endpoint of a cluster cannot be changed"
+       }
+      ]
+     }
+    }
+   },
+   {
+    "name": "cloudProvider",
+    "required": false,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "string",
+      "enum": [
+       "none",
+       "harvester"
+      ],
+      "default": "none",
+      "description": "harvester: RKE2 installs the Harvester cloud provider and CSI driver it ships (load balancer Services and volumes from Harvester); needs the Secret <cluster>-cloud-config. none: no cloud provider in the cluster."
+     }
+    }
+   },
+   {
+    "name": "registry",
+    "required": false,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "object",
+      "default": {},
+      "description": "Pull every image through a registry mirror. Empty: no mirror.",
+      "properties": {
+       "endpoint": {
+        "type": "string",
+        "default": "",
+        "pattern": "^$|https?://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?$",
+        "description": "The mirror, as http(s)://host[:port]. A mirror with a path or with credentials: use fromSecret."
+       },
+       "insecure": {
+        "type": "boolean",
+        "default": false,
+        "description": "Do not verify the mirror's certificate."
+       },
+       "keep": {
+        "type": "array",
+        "default": [],
+        "description": "Registries that stay reachable directly, each as http(s)://host[:port]. Only needed for node images whose first-boot script replaces the registry file instead of merging it (image tool before 3.1.0-e3p.10).",
+        "items": {
+         "type": "string",
+         "pattern": "^https?://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?$"
+        }
+       },
+       "fromSecret": {
+        "type": "boolean",
+        "default": false,
+        "description": "Take the whole registries.yaml from the Secret <cluster>-registries (key registries.yaml) instead of endpoint, insecure and keep. The way to give credentials."
+       }
+      }
+     }
+    }
+   },
+   {
+    "name": "etcdSnapshots",
+    "required": false,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "object",
+      "default": {},
+      "description": "Schedule and target of etcd snapshots. Without scheduleCron RKE2's defaults apply (every 12 hours, 5 kept, on the node). A change replaces the control plane machines one by one: it is RKE2 server configuration.",
+      "properties": {
+       "scheduleCron": {
+        "type": "string",
+        "default": "",
+        "description": "Cron schedule, for example '0 */6 * * *'."
+       },
+       "retention": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 5,
+        "description": "Snapshots kept."
+       },
+       "s3": {
+        "type": "object",
+        "default": {
+         "endpoint": "",
+         "bucket": "",
+         "folder": "",
+         "region": "",
+         "skipTlsVerify": false,
+         "credentialSecret": "",
+         "caSecret": ""
+        },
+        "properties": {
+         "endpoint": {
+          "type": "string",
+          "default": "",
+          "description": "S3 endpoint as host[:port]. Empty: snapshots stay on the node."
+         },
+         "bucket": {
+          "type": "string",
+          "default": ""
+         },
+         "folder": {
+          "type": "string",
+          "default": ""
+         },
+         "region": {
+          "type": "string",
+          "default": ""
+         },
+         "skipTlsVerify": {
+          "type": "boolean",
+          "default": false
+         },
+         "credentialSecret": {
+          "type": "string",
+          "default": "",
+          "description": "Name of the Secret with the S3 keys, in the namespace of the Cluster."
+         },
+         "caSecret": {
+          "type": "string",
+          "default": "",
+          "description": "Name of the Secret with the CA certificate of the endpoint (key ca.pem), in the namespace of the Cluster."
+         }
+        },
+        "x-kubernetes-validations": [
+         {
+          "rule": "self.endpoint == '' || (self.bucket != '' && self.credentialSecret != '')",
+          "message": "an S3 target needs bucket and credentialSecret"
+         }
+        ]
+       }
+      }
+     }
+    }
+   },
+   {
+    "name": "workerLabels",
+    "required": false,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "array",
+      "default": [],
+      "description": "Node labels of the workers, each as key=value. A pool can override it. A change replaces the pool's machines one by one (the labels are given when a node registers).",
+      "items": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_./]*[A-Za-z0-9])?=([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$"
+      }
+     }
+    }
+   },
+   {
+    "name": "certificateRotation",
+    "required": false,
+    "schema": {
+     "openAPIV3Schema": {
+      "type": "string",
+      "default": "",
+      "pattern": "^$|^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "Set to the current time to replace the control plane machines one by one, which gives every control plane node new certificates. (Workers: rollout.after of the pool in the Cluster.) Recorded as a node annotation; the RKE2 control plane has no field for a rollout on request."
+     }
+    }
+   }
+  ],
+  "patches": [
+   {
+    "name": "harvesterCluster",
+    "description": "Target namespace on Harvester; the identity Secret is <cluster>-harvester-identity in the namespace of the Cluster.",
+    "definitions": [
+     {
+      "selector": {
+       "apiVersion": "infrastructure.cluster.x-k8s.io/v1beta1",
+       "kind": "HarvesterClusterTemplate",
+       "matchResources": {
+        "infrastructureCluster": true
+       }
+      },
+      "jsonPatches": [
+       {
+        "op": "replace",
+        "path": "/spec/template/spec/targetNamespace",
+        "valueFrom": {
+         "variable": "vmNamespace"
+        }
+       },
+       {
+        "op": "replace",
+        "path": "/spec/template/spec/identitySecret",
+        "valueFrom": {
+         "template": "name: {{ .builtin.cluster.name }}-harvester-identity\nnamespace: {{ .builtin.cluster.namespace }}\n"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "controlPlaneAddress",
+    "enabledIf": "{{ if eq .controlPlaneEndpoint.mode \"address\" }}true{{ end }}",
+    "definitions": [
+     {
+      "selector": {
+       "apiVersion": "infrastructure.cluster.x-k8s.io/v1beta1",
+       "kind": "HarvesterClusterTemplate",
+       "matchResources": {
+        "infrastructureCluster": true
+       }
+      },
+      "jsonPatches": [
+       {
+        "op": "replace",
+        "path": "/spec/template/spec/loadBalancerConfig",
+        "value": {
+         "ipamType": "external"
+        }
+       },
+       {
+        "op": "add",
+        "path": "/spec/template/spec/controlPlaneEndpoint",
+        "valueFrom": {
+         "template": "host: {{ .controlPlaneEndpoint.host | quote }}\nport: 6443\n"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "controlPlaneMachines",
+    "definitions": [
+     {
+      "selector": {
+       "apiVersion": "infrastructure.cluster.x-k8s.io/v1beta1",
+       "kind": "HarvesterMachineTemplate",
+       "matchResources": {
+        "controlPlane": true
+       }
+      },
+      "jsonPatches": [
+       {
+        "op": "replace",
+        "path": "/spec/template/spec/cpu",
+        "valueFrom": {
+         "variable": "controlPlaneMachine.cpu"
+        }
+       },
+       {
+        "op": "replace",
+        "path": "/spec/template/spec/memory",
+        "valueFrom": {
+         "template": "{{ .controlPlaneMachine.memoryGi }}Gi"
+        }
+       },
+       {
+        "op": "replace",
+        "path": "/spec/template/spec/sshKeyPair",
+        "valueFrom": {
+         "variable": "sshKeyPair"
+        }
+       },
+       {
+        "op": "add",
+        "path": "/spec/template/spec/networks",
+        "valueFrom": {
+         "template": "- {{ .network }}\n"
+        }
+       },
+       {
+        "op": "add",
+        "path": "/spec/template/spec/volumes",
+        "valueFrom": {
+         "template": "- volumeType: image\n  imageName: {{ .image }}\n  volumeSize: {{ .controlPlaneMachine.diskGi }}Gi\n  bootOrder: 1\n"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "workerMachines",
+    "definitions": [
+     {
+      "selector": {
+       "apiVersion": "infrastructure.cluster.x-k8s.io/v1beta1",
+       "kind": "HarvesterMachineTemplate",
+       "matchResources": {
+        "machineDeploymentClass": {
+         "names": [
+          "workers"
+         ]
+        }
+       }
+      },
+      "jsonPatches": [
+       {
+        "op": "replace",
+        "path": "/spec/template/spec/cpu",
+        "valueFrom": {
+         "variable": "workerMachine.cpu"
+        }
+       },
+       {
+        "op": "replace",
+        "path": "/spec/template/spec/memory",
+        "valueFrom": {
+         "template": "{{ .workerMachine.memoryGi }}Gi"
+        }
+       },
+       {
+        "op": "replace",
+        "path": "/spec/template/spec/sshKeyPair",
+        "valueFrom": {
+         "variable": "sshKeyPair"
+        }
+       },
+       {
+        "op": "add",
+        "path": "/spec/template/spec/networks",
+        "valueFrom": {
+         "template": "- {{ .network }}\n"
+        }
+       },
+       {
+        "op": "add",
+        "path": "/spec/template/spec/volumes",
+        "valueFrom": {
+         "template": "- volumeType: image\n  imageName: {{ .image }}\n  volumeSize: {{ .workerMachine.diskGi }}Gi\n  bootOrder: 1\n"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "cloudProvider",
+    "enabledIf": "{{ if eq .cloudProvider \"harvester\" }}true{{ end }}",
+    "definitions": [
+     {
+      "selector": {
+       "apiVersion": "controlplane.cluster.x-k8s.io/v1beta2",
+       "kind": "RKE2ControlPlaneTemplate",
+       "matchResources": {
+        "controlPlane": true
+       }
+      },
+      "jsonPatches": [
+       {
+        "op": "replace",
+        "path": "/spec/template/spec/serverConfig/cloudProviderName",
+        "value": "harvester"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "controlPlaneFiles",
+    "enabledIf": "{{ if or (eq .controlPlaneEndpoint.mode \"address\") (eq .cloudProvider \"harvester\") .registry.fromSecret .registry.endpoint }}true{{ end }}",
+    "definitions": [
+     {
+      "selector": {
+       "apiVersion": "controlplane.cluster.x-k8s.io/v1beta2",
+       "kind": "RKE2ControlPlaneTemplate",
+       "matchResources": {
+        "controlPlane": true
+       }
+      },
+      "jsonPatches": [
+       {
+        "op": "add",
+        "path": "/spec/template/spec/files",
+        "valueFrom": {
+         "template": "{{- if eq .controlPlaneEndpoint.mode \"address\" }}\n- path: /var/lib/rancher/rke2/server/manifests/elemental-kube-vip.yaml\n  permissions: \"0600\"\n  content: |\n    apiVersion: v1\n    kind: ServiceAccount\n    metadata:\n      name: kube-vip\n      namespace: kube-system\n    ---\n    apiVersion: rbac.authorization.k8s.io/v1\n    kind: ClusterRole\n    metadata:\n      name: system:kube-vip-role\n    rules:\n    - apiGroups: [\"\"]\n      resources: [\"services/status\"]\n      verbs: [\"update\"]\n    - apiGroups: [\"\"]\n      resources: [\"services\", \"endpoints\"]\n      verbs: [\"list\", \"get\", \"watch\", \"update\"]\n    - apiGroups: [\"\"]\n      resources: [\"nodes\"]\n      verbs: [\"list\", \"get\", \"watch\", \"update\", \"patch\"]\n    - apiGroups: [\"coordination.k8s.io\"]\n      resources: [\"leases\"]\n      verbs: [\"list\", \"get\", \"watch\", \"update\", \"create\"]\n    - apiGroups: [\"discovery.k8s.io\"]\n      resources: [\"endpointslices\"]\n      verbs: [\"list\", \"get\", \"watch\", \"update\"]\n    ---\n    apiVersion: rbac.authorization.k8s.io/v1\n    kind: ClusterRoleBinding\n    metadata:\n      name: system:kube-vip-binding\n    roleRef:\n      apiGroup: rbac.authorization.k8s.io\n      kind: ClusterRole\n      name: system:kube-vip-role\n    subjects:\n    - kind: ServiceAccount\n      name: kube-vip\n      namespace: kube-system\n    ---\n    apiVersion: apps/v1\n    kind: DaemonSet\n    metadata:\n      name: kube-vip\n      namespace: kube-system\n    spec:\n      selector:\n        matchLabels:\n          app.kubernetes.io/name: kube-vip\n      template:\n        metadata:\n          labels:\n            app.kubernetes.io/name: kube-vip\n        spec:\n          serviceAccountName: kube-vip\n          hostNetwork: true\n          nodeSelector:\n            node-role.kubernetes.io/control-plane: \"true\"\n          tolerations:\n          - operator: Exists\n          containers:\n          - name: kube-vip\n            image: ghcr.io/kube-vip/kube-vip:v1.3.1\n            imagePullPolicy: IfNotPresent\n            args: [\"manager\"]\n            env:\n            - {name: vip_arp, value: \"true\"}\n            - {name: port, value: \"6443\"}\n            - {name: vip_nodename, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}\n            - {name: vip_subnet, value: \"32\"}\n            - {name: dns_mode, value: \"first\"}\n            - {name: cp_enable, value: \"true\"}\n            - {name: cp_namespace, value: \"kube-system\"}\n            - {name: svc_enable, value: \"false\"}\n            - {name: vip_leaderelection, value: \"true\"}\n            - {name: vip_leasename, value: \"plndr-cp-lock\"}\n            - {name: vip_leaseduration, value: \"15\"}\n            - {name: vip_renewdeadline, value: \"10\"}\n            - {name: vip_retryperiod, value: \"2\"}\n            - {name: address, value: \"{{ .controlPlaneEndpoint.host }}\"}\n            securityContext:\n              capabilities:\n                add: [\"NET_ADMIN\", \"NET_RAW\"]\n                drop: [\"ALL\"]\n{{- end }}\n{{- if eq .cloudProvider \"harvester\" }}\n- path: /var/lib/rancher/rke2/etc/config-files/cloud-provider-config\n  permissions: \"0600\"\n  owner: root:root\n  contentFrom:\n    secret:\n      name: {{ .builtin.cluster.name }}-cloud-config\n      key: cloud-config\n- path: /var/lib/rancher/rke2/server/manifests/elemental-harvester-cloud-config.yaml\n  permissions: \"0600\"\n  owner: root:root\n  contentFrom:\n    secret:\n      name: {{ .builtin.cluster.name }}-cloud-config\n      key: secret.yaml\n- path: /var/lib/rancher/rke2/server/manifests/elemental-harvester-cloud-provider-config.yaml\n  permissions: \"0600\"\n  content: |\n    apiVersion: helm.cattle.io/v1\n    kind: HelmChartConfig\n    metadata:\n      name: harvester-cloud-provider\n      namespace: kube-system\n    spec:\n      valuesContent: |-\n        cloudConfig:\n          secretName: elemental-harvester-cloud-config\n          secretKey: cloud-config\n        global:\n          cattle:\n            clusterName: {{ .builtin.cluster.name }}\n    ---\n    apiVersion: helm.cattle.io/v1\n    kind: HelmChartConfig\n    metadata:\n      name: harvester-csi-driver\n      namespace: kube-system\n    spec:\n      valuesContent: |-\n        podSecurityContext:\n          seLinuxOptions:\n            type: spc_t\n{{- end }}\n{{- if or .registry.fromSecret .registry.endpoint }}\n{{- range $path := list \"/var/lib/elemental/kubernetes/registries.yaml\" \"/etc/rancher/rke2/registries.yaml\" }}\n- path: {{ $path }}\n  permissions: \"0600\"\n  owner: root:root\n{{- if $.registry.fromSecret }}\n  contentFrom:\n    secret:\n      name: {{ $.builtin.cluster.name }}-registries\n      key: registries.yaml\n{{- else }}\n  content: |\n    mirrors:\n      \"*\":\n        endpoint:\n          - {{ $.registry.endpoint | quote }}\n{{- range $keep := $.registry.keep }}\n{{- if ne (regexReplaceAll \"^https?://\" $keep \"\") (regexReplaceAll \"^https?://\" $.registry.endpoint \"\") }}\n      {{ regexReplaceAll \"^https?://\" $keep \"\" | quote }}:\n        endpoint:\n          - {{ $keep | quote }}\n{{- end }}\n{{- end }}\n{{- if $.registry.insecure }}\n    configs:\n      {{ regexReplaceAll \"^https?://\" $.registry.endpoint \"\" | quote }}:\n        tls:\n          insecure_skip_verify: true\n{{- end }}\n{{- end }}\n{{- end }}\n{{- end }}\n"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "workerFiles",
+    "enabledIf": "{{ if or (eq .cloudProvider \"harvester\") .registry.fromSecret .registry.endpoint }}true{{ end }}",
+    "definitions": [
+     {
+      "selector": {
+       "apiVersion": "bootstrap.cluster.x-k8s.io/v1beta2",
+       "kind": "RKE2ConfigTemplate",
+       "matchResources": {
+        "machineDeploymentClass": {
+         "names": [
+          "workers"
+         ]
+        }
+       }
+      },
+      "jsonPatches": [
+       {
+        "op": "add",
+        "path": "/spec/template/spec/files",
+        "valueFrom": {
+         "template": "{{- if eq .cloudProvider \"harvester\" }}\n- path: /var/lib/rancher/rke2/etc/config-files/cloud-provider-config\n  permissions: \"0600\"\n  owner: root:root\n  contentFrom:\n    secret:\n      name: {{ .builtin.cluster.name }}-cloud-config\n      key: cloud-config\n{{- end }}\n{{- if or .registry.fromSecret .registry.endpoint }}\n{{- range $path := list \"/var/lib/elemental/kubernetes/registries.yaml\" \"/etc/rancher/rke2/registries.yaml\" }}\n- path: {{ $path }}\n  permissions: \"0600\"\n  owner: root:root\n{{- if $.registry.fromSecret }}\n  contentFrom:\n    secret:\n      name: {{ $.builtin.cluster.name }}-registries\n      key: registries.yaml\n{{- else }}\n  content: |\n    mirrors:\n      \"*\":\n        endpoint:\n          - {{ $.registry.endpoint | quote }}\n{{- range $keep := $.registry.keep }}\n{{- if ne (regexReplaceAll \"^https?://\" $keep \"\") (regexReplaceAll \"^https?://\" $.registry.endpoint \"\") }}\n      {{ regexReplaceAll \"^https?://\" $keep \"\" | quote }}:\n        endpoint:\n          - {{ $keep | quote }}\n{{- end }}\n{{- end }}\n{{- if $.registry.insecure }}\n    configs:\n      {{ regexReplaceAll \"^https?://\" $.registry.endpoint \"\" | quote }}:\n        tls:\n          insecure_skip_verify: true\n{{- end }}\n{{- end }}\n{{- end }}\n{{- end }}\n"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "workerLabels",
+    "enabledIf": "{{ if .workerLabels }}true{{ end }}",
+    "definitions": [
+     {
+      "selector": {
+       "apiVersion": "bootstrap.cluster.x-k8s.io/v1beta2",
+       "kind": "RKE2ConfigTemplate",
+       "matchResources": {
+        "machineDeploymentClass": {
+         "names": [
+          "workers"
+         ]
+        }
+       }
+      },
+      "jsonPatches": [
+       {
+        "op": "add",
+        "path": "/spec/template/spec/agentConfig/nodeLabels",
+        "valueFrom": {
+         "variable": "workerLabels"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "certificateRotation",
+    "enabledIf": "{{ if .certificateRotation }}true{{ end }}",
+    "definitions": [
+     {
+      "selector": {
+       "apiVersion": "controlplane.cluster.x-k8s.io/v1beta2",
+       "kind": "RKE2ControlPlaneTemplate",
+       "matchResources": {
+        "controlPlane": true
+       }
+      },
+      "jsonPatches": [
+       {
+        "op": "add",
+        "path": "/spec/template/spec/agentConfig/nodeAnnotations",
+        "valueFrom": {
+         "template": "elemental.suse.com/certificates-rotated: {{ .certificateRotation | quote }}\n"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "etcdSnapshots",
+    "enabledIf": "{{ if .etcdSnapshots.scheduleCron }}true{{ end }}",
+    "definitions": [
+     {
+      "selector": {
+       "apiVersion": "controlplane.cluster.x-k8s.io/v1beta2",
+       "kind": "RKE2ControlPlaneTemplate",
+       "matchResources": {
+        "controlPlane": true
+       }
+      },
+      "jsonPatches": [
+       {
+        "op": "add",
+        "path": "/spec/template/spec/serverConfig/etcd",
+        "valueFrom": {
+         "template": "backupConfig:\n  scheduleCron: {{ .etcdSnapshots.scheduleCron | quote }}\n  retention: {{ .etcdSnapshots.retention | quote }}\n{{- if .etcdSnapshots.s3.endpoint }}\n  s3:\n    endpoint: {{ .etcdSnapshots.s3.endpoint | quote }}\n    bucket: {{ .etcdSnapshots.s3.bucket | quote }}\n{{- if .etcdSnapshots.s3.folder }}\n    folder: {{ .etcdSnapshots.s3.folder | quote }}\n{{- end }}\n{{- if .etcdSnapshots.s3.region }}\n    region: {{ .etcdSnapshots.s3.region | quote }}\n{{- end }}\n    enforceSslVerify: {{ not .etcdSnapshots.s3.skipTlsVerify }}\n    s3CredentialSecret:\n      name: {{ .etcdSnapshots.s3.credentialSecret | quote }}\n      namespace: {{ .builtin.cluster.namespace }}\n{{- if .etcdSnapshots.s3.caSecret }}\n    endpointCAsecret:\n      name: {{ .etcdSnapshots.s3.caSecret | quote }}\n      namespace: {{ .builtin.cluster.namespace }}\n{{- end }}\n{{- end }}\n"
+        }
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}

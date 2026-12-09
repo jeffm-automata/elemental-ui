@@ -84,9 +84,16 @@ export function validMinutes(minutes: number): boolean {
   return Number.isInteger(minutes) && minutes >= 1 && minutes <= MAX_UNHEALTHY_MINUTES;
 }
 
+const TOPOLOGY_OWNED_LABEL = 'topology.cluster.x-k8s.io/owned';
+
 /** The health check that selects the machines of a pool, whoever wrote it; undefined when there is none. */
 export function healthCheckFor(checks: any[] | null | undefined, clusterName: string, poolName: string): any {
-  return (checks || []).find((c) => c?.spec?.clusterName === clusterName && c?.spec?.selector?.matchLabels?.[DEPLOYMENT_NAME_LABEL] === poolName);
+  return (checks || []).find((c) => c?.spec?.clusterName === clusterName && (
+    c?.spec?.selector?.matchLabels?.[DEPLOYMENT_NAME_LABEL] === poolName ||
+    // The check Cluster API's topology controller makes for a pool of a cluster made from a ClusterClass: it is
+    // named after the pool's MachineDeployment and selects by the controller's own labels
+    (c?.metadata?.labels?.[TOPOLOGY_OWNED_LABEL] !== undefined && c?.metadata?.name === poolName)
+  ));
 }
 
 export interface HealthCheckSummary {

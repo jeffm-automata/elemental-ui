@@ -18,7 +18,11 @@ import {
   pickedText, runningByPool, upgradePhases, upgradeReadiness, upgradeState, SUC_CHART_SETTING, SUC_NAME, SUC_NAMESPACE
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
-import { nodeImagePlan } from '../lib/nodeimage';
+import { nodeImagePlan, nodeImagesOfRelease } from '../lib/nodeimage';
+import {
+  autoReplaceTopology, classRefOf, nodeImageBlocked, relabelTopology, releaseStrategy, replacePlan, replaceProgress, replaceRelease, resizeTopology,
+  rotateTopology, scaleTopology, scheduleTopology, topologyPoolName
+} from '../lib/topology';
 import {
   credentialState, makeIdentity, recordIdentityPatch, recordedIdentity, renewedIdentity
 } from '../lib/credential';
@@ -185,6 +189,8 @@ export default {
       giveUpAsk:          false,
       // Disk images of the cluster's Harvester (for the node image of the applied release); null: not read or not readable
       harvesterImages:    null,
+      // Upgrade by replacing every machine instead of in place (clusters made from a template only)
+      replaceMachines:    false,
       harvesterImagesFor: '',
       nodeImageDone:      '',
       showRollout:        false,
@@ -338,17 +344,19 @@ export default {
         return {
           ...p,
           bootstrapName,
+          // The pool's name in the Cluster's topology (clusters made from a template)
+          topologyName: md ? topologyPoolName(md, this.name) : '',
           // undefined: the pool's bootstrap template could not be read, so its labels are not known
-          labels:      this.bootstrapTemplates[bootstrapName] ? poolLabels(this.bootstrapTemplates[bootstrapName]) : undefined,
-          healthCheck: p.role === 'worker' ? healthCheckSummary(healthCheckFor(this.healthChecks, this.name, p.name)) : null,
-          running:     this.versionsText(running),
+          labels:       this.bootstrapTemplates[bootstrapName] ? poolLabels(this.bootstrapTemplates[bootstrapName]) : undefined,
+          healthCheck:  p.role === 'worker' ? healthCheckSummary(healthCheckFor(this.healthChecks, this.name, p.name)) : null,
+          running:      this.versionsText(running),
           // The declared version is worth a line of its own only when it is not what runs
-          drift:       running.length > 0 && running.some((r) => r.version !== p.version),
-          cpu:         t.cpu || '',
-          memory:      t.memory || '',
-          disk:        t.volumes?.[0]?.volumeSize || '',
-          size:        templateSize(this.templates[p.templateName]),
-          canScale:    p.role === 'worker' ? this.can.scaleWorkers : this.can.scaleControlPlane,
+          drift:        running.length > 0 && running.some((r) => r.version !== p.version),
+          cpu:          t.cpu || '',
+          memory:       t.memory || '',
+          disk:         t.volumes?.[0]?.volumeSize || '',
+          size:         templateSize(this.templates[p.templateName]),
+          canScale:     p.role === 'worker' ? this.can.scaleWorkers : this.can.scaleControlPlane,
         };
       });
     },
@@ -857,6 +865,66 @@ export default {
       return version && this.upgrade === 'applied' && this.release?.spec?.registry ? { registry: this.release.spec.registry, version } : null;
     },
 
+    /** The ClusterClass the cluster was made from ("created from a template"); null when its objects were written one by one */
+    classRef() {
+      return classRefOf(this.cluster);
+    },
+
+    /**
+     * On a cluster made from a template every change goes through the Cluster object: Cluster API's topology
+     * controller owns the other objects and puts a direct change back (lib/topology.ts).
+     */
+    classMade() {
+      return !!this.classRef;
+    },
+
+    /**
+     * Why "start new machines at release X" is not offered on a cluster made from a template, when it would
+     * be on another cluster: after an upgrade in place the image the Cluster names is not one of the release.
+     */
+    classImageNote() {
+      if (!nodeImageBlocked(this.cluster) || !this.appliedRef || !Array.isArray(this.harvesterImages)) {
+        return '';
+      }
+      const variables = this.cluster?.spec?.topology?.variables || [];
+      const image = `${ variables.find((v) => v?.name === 'image')?.value || '' }`;
+      const vmNamespace = `${ variables.find((v) => v?.name === 'vmNamespace')?.value || '' }`;
+      const ofRelease = nodeImagesOfRelease(this.harvesterImages, this.appliedRef, vmNamespace).map((i) => i.name);
+
+      if (!image || ofRelease.includes(image)) {
+        return '';
+      }
+
+      return this.t('elemental3.template.imageNote', { release: this.appliedRef.version, image }, true);
+    },
+
+    /** The upgrade by replacement of a cluster made from a template: whether it can start, and the change (lib/topology.ts) */
+    replace() {
+      const known = this.target ? this.knownReleases.find((r) => r.version === this.target.version && (!r.registry || !this.target.registry || r.registry === this.target.registry)) : null;
+
+      return replacePlan({
+        cluster:        this.cluster,
+        target:         this.target ? { ...this.target, kubernetes: known?.kubernetes || '' } : null,
+        images:         this.harvesterImages,
+        kubelets:       this.nodeList ? this.nodeList.map((n) => n.kubelet).filter((k) => !!k) : null,
+        upgradeRunning: this.upgradeRunning,
+        rolloutRunning: !!this.activeRestore || !!rolloutRunning(this.controlPlane, this.machineDeployments, this.machines),
+      });
+    },
+
+    replaceBlocks() {
+      return this.replace.blocks.map((b) => this.t(`elemental3.replaceUpgrade.block.${ b.code }`, b.params || {}, true));
+    },
+
+    /** A replacement that is under way: the Release names the strategy and is not applied yet */
+    replacing() {
+      if (!this.classMade || releaseStrategy(this.release) !== 'Replace' || !this.upgradeRunning) {
+        return null;
+      }
+
+      return replaceProgress(this.cluster, this.machines);
+    },
+
     /** What to do about the machine templates after an upgrade in place (lib/nodeimage.ts) */
     nodeImage() {
       const pools = this.pools.map((p) => ({
@@ -865,7 +933,9 @@ export default {
       const first = pools.map((p) => `${ p.template?.spec?.template?.spec?.volumes?.find((v) => !!v?.imageName)?.imageName || '' }`).find((n) => n.includes('/')) || '';
       const busy = !!this.busy || this.upgradeRunning || !!this.activeRestore || !!rolloutRunning(this.controlPlane, this.machineDeployments, this.machines);
 
-      return nodeImagePlan(this.appliedRef, pools, this.harvesterImages, first.split('/')[0], busy);
+      // Never on a cluster made from a template: an edited template would make Cluster API replace the pool's
+      // machines by machines with the OLD image (classImageNote says so on the page)
+      return nodeImagePlan(nodeImageBlocked(this.cluster) ? null : this.appliedRef, pools, this.harvesterImages, first.split('/')[0], busy);
     },
 
     /** No Release yet although the cluster's Lifecycle Manager serves the API and the page knows what the cluster was created from */
@@ -952,7 +1022,14 @@ export default {
     },
 
     canUpgrade() {
-      return !!this.target && !this.busy && !this.activeRestore && !this.rolloutIssues.length && preflightPassed(this.preflightChecks);
+      const base = !!this.target && !this.busy && !this.activeRestore && preflightPassed(this.preflightChecks);
+
+      if (this.classMade && this.replaceMachines) {
+        return base && !this.replace.blocks.length;
+      }
+
+      // On a cluster made from a template an upgrade in place is not started while Cluster API replaces machines
+      return base && !this.rolloutIssues.length && !(this.classMade && !!rolloutRunning(this.controlPlane, this.machineDeployments, this.machines));
     },
 
     /** True while a control is disabled for lack of a right: only then are the rights asked again */
@@ -976,6 +1053,18 @@ export default {
 
     appliedRef() {
       this.loadNodeImages();
+    },
+
+    // The strategy is part of the object the cluster is asked about, and the replacement needs the Harvester's images
+    replaceMachines(neu) {
+      this.dryRunError = undefined;
+      this.dryRunFor = '';
+      if (neu) {
+        this.loadNodeImages(true);
+      }
+      if (this.target) {
+        this.dryRunRelease();
+      }
     },
 
     // The options are part of the object the cluster is asked about: ask again when they change
@@ -1040,6 +1129,15 @@ export default {
 
     mgmt(method, path, data, contentType) {
       return this.request(method, `${ MGMT_API }${ path }`, data, contentType);
+    },
+
+    /**
+     * One change of a cluster made from a template: a JSON patch of the Cluster that tests the version that
+     * was read (lib/topology.ts). A Cluster that changed in between is refused by the API server (409 or 422);
+     * the page has read again by the time the user tries once more.
+     */
+    async patchTopology(patch) {
+      this.cluster = await this.mgmt('patch', objectPath(API.cluster, this.namespace, this.name), patch, 'application/json-patch+json');
     },
 
     workload(method, path, data, contentType) {
@@ -1144,7 +1242,8 @@ export default {
       if (!ref?.name) {
         return;
       }
-      const id = recordedIdentity(this.infra);
+      // On a cluster made from a template the form records the identity on the Cluster: the HarvesterCluster is the controller's
+      const id = recordedIdentity(this.classMade ? this.cluster : this.infra);
       const key = `${ ref.name }/${ id.token?.name || '' }/${ id.expiresAt }`;
 
       if (key === this.credentialFor && this.credential && this.credential.state !== 'unknown') {
@@ -1220,7 +1319,11 @@ export default {
           throw new Error(this.t('elemental3.credential.createFailed', { error: errorText(last) }, true));
         }
         try {
-          this.infra = await this.mgmt('patch', objectPath(API.infraCluster, this.namespace, this.infra.metadata.name), recordIdentityPatch(identity), 'application/merge-patch+json');
+          if (this.classMade) {
+            this.cluster = await this.mgmt('patch', objectPath(API.cluster, this.namespace, this.name), recordIdentityPatch(identity), 'application/merge-patch+json');
+          } else {
+            this.infra = await this.mgmt('patch', objectPath(API.infraCluster, this.namespace, this.infra.metadata.name), recordIdentityPatch(identity), 'application/merge-patch+json');
+          }
         } catch (e) {
           this.credentialNote = this.t('elemental3.credential.notRecorded', { error: errorText(e) }, true);
         }
@@ -1531,7 +1634,11 @@ export default {
       this.busy = `scale:${ pool.key }`;
       this.actionError = '';
       try {
-        await this.mgmt('patch', objectPath(api, this.namespace, pool.name), { spec: { replicas } }, 'application/merge-patch+json');
+        if (this.classMade) {
+          await this.patchTopology(scaleTopology(this.cluster, pool.role === 'worker' ? pool.topologyName : '', replicas));
+        } else {
+          await this.mgmt('patch', objectPath(api, this.namespace, pool.name), { spec: { replicas } }, 'application/merge-patch+json');
+        }
         await this.load();
       } catch (e) {
         this.actionError = this.t('elemental3.pools.scaleFailed', { name: pool.name, error: errorText(e) }, true);
@@ -1591,8 +1698,13 @@ export default {
       this.busy = `resize:${ pool.key }`;
       this.actionError = '';
       try {
-        await this.mgmt('post', collectionPath(API.infraMachine, this.namespace), template);
-        await this.mgmt('patch', objectPath(API.md, this.namespace, pool.name), poolTemplatePatch(template.metadata.name), 'application/merge-patch+json');
+        if (this.classMade) {
+          // The pool's own value of the size variable; the disk stays what the pool's template has
+          await this.patchTopology(resizeTopology(this.cluster, pool.topologyName, to, parseInt(`${ pool.disk }`, 10) || 40));
+        } else {
+          await this.mgmt('post', collectionPath(API.infraMachine, this.namespace), template);
+          await this.mgmt('patch', objectPath(API.md, this.namespace, pool.name), poolTemplatePatch(template.metadata.name), 'application/merge-patch+json');
+        }
         this.resizing = '';
         await this.load();
       } catch (e) {
@@ -1621,7 +1733,11 @@ export default {
       this.busy = `autoReplace:${ pool.key }`;
       this.actionError = '';
       try {
-        await this.mgmt('post', collectionPath(MHC_API, this.namespace), healthCheck(this.name, this.namespace, pool.name, this.minutesFor(pool)));
+        if (this.classMade) {
+          await this.patchTopology(autoReplaceTopology(this.cluster, pool.topologyName, true, this.minutesFor(pool)));
+        } else {
+          await this.mgmt('post', collectionPath(MHC_API, this.namespace), healthCheck(this.name, this.namespace, pool.name, this.minutesFor(pool)));
+        }
         await this.load();
       } catch (e) {
         this.actionError = this.t('elemental3.autoReplace.failed', { name: pool.name, error: errorText(e) }, true);
@@ -1637,7 +1753,12 @@ export default {
       this.busy = `autoReplace:${ pool.key }`;
       this.actionError = '';
       try {
-        await this.mgmt('delete', objectPath(MHC_API, this.namespace, pool.healthCheck.name));
+        if (this.classMade) {
+          // The health check is the controller's object: deleted by hand it would come back
+          await this.patchTopology(autoReplaceTopology(this.cluster, pool.topologyName, false));
+        } else {
+          await this.mgmt('delete', objectPath(MHC_API, this.namespace, pool.healthCheck.name));
+        }
         await this.load();
       } catch (e) {
         this.actionError = this.t('elemental3.autoReplace.failed', { name: pool.name, error: errorText(e) }, true);
@@ -1680,8 +1801,12 @@ export default {
       this.busy = `relabel:${ pool.key }`;
       this.actionError = '';
       try {
-        await this.mgmt('post', collectionPath(API.bootstrap, this.namespace), template);
-        await this.mgmt('patch', objectPath(API.md, this.namespace, pool.name), poolBootstrapPatch(template.metadata.name), 'application/merge-patch+json');
+        if (this.classMade) {
+          await this.patchTopology(relabelTopology(this.cluster, pool.topologyName, this.typedLabels().labels));
+        } else {
+          await this.mgmt('post', collectionPath(API.bootstrap, this.namespace), template);
+          await this.mgmt('patch', objectPath(API.md, this.namespace, pool.name), poolBootstrapPatch(template.metadata.name), 'application/merge-patch+json');
+        }
         this.relabeling = '';
         await this.load();
       } catch (e) {
@@ -1724,8 +1849,12 @@ export default {
       this.busy = 'rotate';
       this.actionError = '';
       try {
-        for (const p of patches) {
-          await this.mgmt('patch', objectPath(p.api, this.namespace, p.name), p.patch, 'application/merge-patch+json');
+        if (this.classMade) {
+          await this.patchTopology(rotateTopology(this.cluster, this.rotateScope, rotationStamp()));
+        } else {
+          for (const p of patches) {
+            await this.mgmt('patch', objectPath(p.api, this.namespace, p.name), p.patch, 'application/merge-patch+json');
+          }
         }
         this.confirmRotate = false;
         await this.load();
@@ -1810,7 +1939,12 @@ export default {
             ca = { name: caSecret.metadata.name, namespace: this.namespace };
           }
         }
-        await this.mgmt('patch', objectPath(API.controlPlane, this.namespace, this.controlPlane.metadata.name), schedulePatch(this.scheduleTo.cron, Number(this.scheduleTo.retention), s3, ca), 'application/merge-patch+json');
+        if (this.classMade) {
+          // The variable of the class; with it set, a patch of the RKE2ControlPlane would be put back by the controller
+          await this.patchTopology(scheduleTopology(this.cluster, this.scheduleTo.cron, Number(this.scheduleTo.retention), s3, ca));
+        } else {
+          await this.mgmt('patch', objectPath(API.controlPlane, this.namespace, this.controlPlane.metadata.name), schedulePatch(this.scheduleTo.cron, Number(this.scheduleTo.retention), s3, ca), 'application/merge-patch+json');
+        }
         this.editingSchedule = false;
         this.scheduleTo.accessKey = '';
         this.scheduleTo.secretKey = '';
@@ -2105,7 +2239,10 @@ export default {
     },
 
     writeRelease(dryRun) {
-      const obj = buildRelease(this.name, this.target, this.release, this.rollout);
+      const built = buildRelease(this.name, this.target, this.release, this.rollout);
+      // By replacement: the Lifecycle Manager makes no upgrade plans and waits for the nodes. In place on a cluster
+      // whose last upgrade was a replacement: the strategy is named again, or the merge patch would leave Replace
+      const obj = this.classMade ? (this.replaceMachines ? replaceRelease(built) : { ...built, spec: { ...built.spec, upgradeStrategy: 'InPlace' } }) : built;
       const q = dryRun ? '?dryRun=All' : '';
 
       if (this.release) {
@@ -2144,14 +2281,55 @@ export default {
       if (!this.canUpgrade) {
         return;
       }
+      const byReplacement = this.classMade && this.replaceMachines;
+      // Taken before anything is written: the plan is computed from what is on the page now
+      const patch = byReplacement ? this.replace.patch : null;
+
+      if (byReplacement && !patch) {
+        return;
+      }
       this.busy = 'upgrade';
       this.actionError = '';
+      if (byReplacement) {
+        // A Lifecycle Manager that does not know the strategy would not refuse the Release: the API server drops
+        // the field it does not know, and the nodes would be upgraded in place WHILE Cluster API replaces them.
+        // So the cluster is asked first, without storing anything, and must answer with the strategy in place.
+        try {
+          if (releaseStrategy(await this.writeRelease(true)) !== 'Replace') {
+            throw new Error(this.t('elemental3.replaceUpgrade.strategyUnknown'));
+          }
+        } catch (e) {
+          this.actionError = this.t('elemental3.release.upgradeFailed', { error: refusalReason(errorText(e)) }, true);
+          this.busy = '';
+
+          return;
+        }
+      }
       try {
+        // The Release first, always: with the strategy Replace in the cluster no upgrade plan of an older
+        // release can take a new machine and put the older release on it
         this.release = await this.writeRelease(false);
-        this.targetKey = '';
-        await this.loadWorkload();
       } catch (e) {
         this.actionError = this.t('elemental3.release.upgradeFailed', { error: refusalReason(errorText(e)) }, true);
+        this.busy = '';
+
+        return;
+      }
+      if (byReplacement) {
+        try {
+          // Then the one change of the Cluster: Kubernetes version and node image together
+          await this.patchTopology(patch);
+          await this.load();
+        } catch (e) {
+          this.actionError = this.t('elemental3.replaceUpgrade.clusterFailed', { error: errorText(e) }, true);
+        }
+        this.replaceMachines = false;
+      }
+      this.targetKey = '';
+      try {
+        await this.loadWorkload();
+      } catch (e) {
+        this.actionError = this.actionError || this.t('elemental3.release.upgradeFailed', { error: refusalReason(errorText(e)) }, true);
       }
       this.busy = '';
     },
@@ -2188,8 +2366,9 @@ export default {
     },
 
     /** Reads the disk images of the cluster's Harvester once per applied release (for nodeImage) */
-    async loadNodeImages() {
-      const key = this.appliedRef ? `${ this.appliedRef.registry }:${ this.appliedRef.version }` : '';
+    async loadNodeImages(again = false) {
+      // For an upgrade by replacement the images are read on request, whatever release is applied
+      const key = again ? `again:${ Date.now() }` : (this.appliedRef ? `${ this.appliedRef.registry }:${ this.appliedRef.version }` : '');
       const id = this.harvesterId();
 
       if (!key || !id || key === this.harvesterImagesFor) {
@@ -2866,6 +3045,51 @@ export default {
             </button>
           </div>
         </div>
+        <div
+          v-if="classMade && can.scaleControlPlane"
+          class="mb-10"
+          data-testid="elemental3-replace-upgrade"
+        >
+          <label class="e3-small">
+            <input
+              v-model="replaceMachines"
+              type="checkbox"
+              :disabled="!!busy"
+              data-testid="elemental3-replace-upgrade-choice"
+            >
+            {{ t('elemental3.replaceUpgrade.choice') }}
+          </label>
+          <div
+            v-if="replaceMachines && target && !replace.blocks.length"
+            class="text-muted e3-small mt-5"
+            data-testid="elemental3-replace-upgrade-plan"
+          >
+            {{ t('elemental3.replaceUpgrade.plan', { image: replace.image.name, version: replace.version, fromImage: replace.from.image, fromVersion: replace.from.version }, true) }}
+          </div>
+          <div
+            v-if="replaceMachines && target && replace.blocks.length"
+            class="text-error e3-small mt-5"
+            data-testid="elemental3-replace-upgrade-blocked"
+          >
+            <div
+              v-for="(b, i) in replaceBlocks"
+              :key="i"
+            >
+              {{ b }}
+            </div>
+          </div>
+        </div>
+        <div
+          v-if="replacing"
+          class="e3-small mb-10"
+          data-testid="elemental3-replace-upgrade-progress"
+        >
+          {{ t('elemental3.replaceUpgrade.progress', { replaced: replacing.replaced, total: replacing.total, version: cluster.spec.topology.version }, true) }}
+          <span
+            v-if="replacing.message"
+            class="text-muted"
+          >{{ replacing.message }}</span>
+        </div>
 
         <p
           v-if="!rancherCluster && !provisioned"
@@ -2946,6 +3170,12 @@ export default {
             {{ t('elemental3.release.recordInstalled.note') }}
           </div>
         </div>
+        <Banner
+          v-if="classImageNote"
+          color="info"
+          data-testid="elemental3-template-image-note"
+          :label="classImageNote"
+        />
         <div
           v-if="nodeImage.state !== 'none' || nodeImageDone"
           class="mb-10"
