@@ -568,9 +568,11 @@ elemental3:
       ready: Ready for an upgrade
       waiting: 'Not ready for an upgrade yet: Rancher is still setting up the imported cluster'
       unknown: Could not check whether the cluster is ready for an upgrade
+      catchUp: 'Not ready for another upgrade yet: machines that joined later are being brought to the applied release'
     explain:
       waiting: 'After the import Rancher replaces the upgrade controller in the cluster with its own and installs its node agent. This needs no action and usually takes 5 to 35 minutes. An upgrade started earlier fails on every node until Rancher is done, so Upgrade stays disabled until the checks below pass. This page checks again every 10 seconds.'
       unknown: 'One of the checks below could not be read with your account. If the cluster was imported less than about 35 minutes ago, Rancher may still be replacing its upgrade controller, and an upgrade started now can fail on every node until that is done. Upgrade is not disabled.'
+      catchUp: 'The Lifecycle Manager is upgrading machines that joined the cluster after the release was applied. This needs no action. Upgrade stays disabled until they are done, so that two upgrades do not work on one node.'
     lifecycleManager:
       ok: 'The Lifecycle Manager of the release is installed'
       missing: 'The Lifecycle Manager of the release is not installed yet (the release installs its applications after the first boot)'
@@ -591,13 +593,15 @@ elemental3:
     plans:
       ok: 'Rancher''s node agent is installed on every node: no plan of the upgrade controller is open'
       applying: 'Not yet applied to every node: {plans}'
+      catchUp: 'The Lifecycle Manager is bringing {nodeCount, plural, =0 {a machine} =1 {machine {nodes}} other {machines {nodes}}} to the applied release'
+      catchUpFailed: 'The Lifecycle Manager could not bring {nodeCount, plural, =0 {a machine} =1 {machine {nodes}} other {machines {nodes}}} to the applied release (see the release above)'
       unread: 'The plans of the upgrade controller could not be read'
   preflight:
     title: 'Checks before upgrading to {version}'
     note: 'One Release object is written for {manifest}. The Lifecycle Manager in the cluster then upgrades the OS, Kubernetes and the applications, node by node.'
     settled:
       ok: 'Rancher has finished setting up the imported cluster (see "Ready for an upgrade" above)'
-      failed: 'Rancher is still setting up the imported cluster (see "Not ready for an upgrade yet" above)'
+      failed: '{because, select, catchUp {Machines that joined later are still being brought to the applied release (see "Not ready for another upgrade yet" above)} other {Rancher is still setting up the imported cluster (see "Not ready for an upgrade yet" above)}}'
       unknown: 'Whether Rancher has finished setting up the imported cluster could not be checked'
     nodesReady:
       ok: 'All {count} nodes are Ready'
@@ -626,8 +630,8 @@ elemental3:
   clusterPreflight:
     title: 'Checks by the Lifecycle Manager in the cluster, for {version}'
     checkedAt: ' (last run {time})'
-    blocked: 'The upgrade to {version} has not started and nothing was changed: a check failed. The Lifecycle Manager repeats the checks every minute and starts the upgrade by itself when they pass. To give up, set another release.'
-    pending: 'The upgrade to {version} has not started yet: a check has no verdict (the free disk space of a node is read twice, and both readings must agree). Nothing has failed; it goes on by itself.'
+    blocked: 'The upgrade to {version} has not started and nothing was changed: a check failed. The Lifecycle Manager repeats the checks every minute and starts the upgrade by itself when they pass. Nothing has to be undone to give it up.'
+    pending: 'The upgrade to {version} has not started yet: a check has no verdict (the free disk space of a node is read twice, and both readings must agree). Nothing has failed. The second reading is taken about 20 seconds after the first.'
     check:
       UpgradePath: 'Upgrade path:'
       RegistryReachable: 'Registry:'
@@ -642,6 +646,20 @@ elemental3:
   catchUp:
     running: 'Release {version} is applied. {count, plural, =0 {A machine that joined later} =1 {One machine that joined later ({nodes})} other {# machines that joined later ({nodes})}} {count, plural, =1 {is} =0 {is} other {are}} being brought to it. This is not a new upgrade.'
     failed: 'Release {version} is applied. {count, plural, =0 {A machine that joined later} =1 {One machine that joined later ({nodes})} other {# machines that joined later ({nodes})}} could not be brought to it.'
+  failedAttempts:
+    title: '{count, plural, =1 {One attempt of an upgrade job} other {# attempts of upgrade jobs}} ended without success'
+    running: ' The job starts again by itself; this is not a failed upgrade. A node that restarts before its new system is installed boots the system it ran before.'
+    over: ' Each was tried again by itself. Kept because the pods and their logs are removed when a phase has ended.'
+    container: '{time}, node {node}: container {container} of {plan} ended with exit code {exitCode} ({reason}).'
+    pod: '{time}, node {node}: the pod of {plan} failed ({reason}).'
+  giveUp:
+    ask: 'Give up the upgrade to {version}'
+    confirm:
+      setApplied: 'Give up the upgrade to {version}? Release {applied}, which the cluster runs, is set again. No node is touched.'
+      delete: 'Give up the upgrade to {version}? The Release object is deleted; the cluster stays on the release it was created from. No node is touched.'
+    'yes': 'Yes, give it up'
+    'no': 'No'
+    failed: 'The upgrade could not be given up: {error}'
   rollout:
     show: 'Upgrade options'
     hide: 'Hide upgrade options'
@@ -652,6 +670,9 @@ elemental3:
     drainTimeout: 'Drain timeout (minutes)'
     drainTimeoutMinutes: 'Drain timeout (minutes)'
     note: 'These options belong to the Release that "Upgrade" writes. A node that is not drained is cordoned only: its pods are stopped by the reboot. With one node in a role the Lifecycle Manager does not drain that role (there is nowhere to move its pods). Control plane concurrency and the drain timeout need Lifecycle Manager 0.3.1-e3p.9 or later in the target release.'
+    lowered:
+      workerConcurrency: 'The last upgrade ran {from} worker nodes at the same time; the cluster has {to, plural, =1 {1 worker node} other {# worker nodes}} now, so {to} is used.'
+      controlPlaneConcurrency: 'The last upgrade ran {from} control plane nodes at the same time; with the control plane nodes the cluster has now at most {to} can be away, so {to} is used.'
     problem:
       notANumber: '{field}: a whole number, 1 or more'
       quorum: '{field}: with {count} control plane nodes at most {max} can be away at once, or etcd loses its quorum'

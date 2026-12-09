@@ -474,6 +474,82 @@ export function rolloutOf(release: any): Rollout {
 }
 
 /**
+ * Options taken over from the cluster's Release, fitted to the cluster as it is now. The Release keeps the
+ * options of its last upgrade; a pool that was scaled down since made "2 workers at the same time" an error that
+ * kept Upgrade disabled until the options were opened and changed (RUN-D, finding 10). Values the user did not
+ * type are lowered to what the cluster allows; `lowered` names the fields that were. Node counts of 0 mean
+ * "not known" and change nothing.
+ */
+export function fitRollout(r: Rollout, controlPlaneNodes: number, workerNodes: number): { rollout: Rollout; lowered: { field: keyof Rollout; from: number; to: number }[] } {
+  const rollout = { ...r };
+  const lowered: { field: keyof Rollout; from: number; to: number }[] = [];
+  const cpMax = maxControlPlaneConcurrency(controlPlaneNodes);
+
+  if (workerNodes > 0 && Number(r.workerConcurrency) > workerNodes) {
+    lowered.push({
+      field: 'workerConcurrency', from: Number(r.workerConcurrency), to: workerNodes
+    });
+    rollout.workerConcurrency = workerNodes;
+  }
+  if (controlPlaneNodes > 0 && Number(r.controlPlaneConcurrency) > cpMax) {
+    lowered.push({
+      field: 'controlPlaneConcurrency', from: Number(r.controlPlaneConcurrency), to: cpMax
+    });
+    rollout.controlPlaneConcurrency = cpMax;
+  }
+
+  return { rollout, lowered };
+}
+
+export interface GiveUp {
+  /** '' : nothing to give up (no upgrade waits before its start) */
+  how: '' | 'setApplied' | 'delete';
+  /** The release the upgrade was meant to reach */
+  target: string;
+  /** setApplied: the release that is applied and is set again */
+  applied: string;
+  /** setApplied: the merge patch */
+  patch?: any;
+}
+
+/**
+ * How the user gives up an upgrade that the Lifecycle Manager's checks hold before its start (failed, or no
+ * verdict yet): nothing was changed on the cluster, and before Lifecycle Manager 0.3.1-e3p.13 such a Release could
+ * neither be deleted nor set back (RUN-D, finding 2).
+ *  - A release is applied: it is set again (version, and the repository it came from when the catalog knows it;
+ *    otherwise the repository stays). The Lifecycle Manager then looks at the charts of that release only.
+ *  - The Release is the cluster's first (nothing applied through it): it is deleted.
+ * An upgrade that has started is not given up here.
+ */
+export function giveUp(release: any, known: ReleaseOption[] = []): GiveUp {
+  const pf = clusterPreflight(release);
+  const target = `${ release?.spec?.version || '' }`;
+  const applied = appliedVersion(release);
+
+  if (!release || !(pf.blocked || pf.pending) || pf.version !== target) {
+    return {
+      how: '', target, applied
+    };
+  }
+  if (!applied) {
+    return {
+      how: 'delete', target, applied
+    };
+  }
+  if (applied === target) {
+    return {
+      how: '', target, applied
+    };
+  }
+  const entries = known.filter((k) => k.version === applied && !!k.registry);
+  const registry = entries.find((k) => k.registry === release.spec?.registry)?.registry || entries[0]?.registry || release.spec?.registry;
+
+  return {
+    how: 'setApplied', target, applied, patch: { spec: { version: applied, registry } }
+  };
+}
+
+/**
  * The spec fields for the rollout options. Only what differs from the defaults is written, so that a Release for
  * a Lifecycle Manager that does not know control plane concurrency or the drain timeout (before 0.3.1-e3p.9)
  * stays one it accepts as long as these two are left alone. A field the existing Release carries and the user
@@ -824,6 +900,43 @@ export function catchUp(release: any): CatchUp {
   };
 }
 
+export interface FailedAttempt {
+  node: string;
+  plan: string;
+  pod: string;
+  /** '' when the pod failed as a whole (its node went away) */
+  container: string;
+  /** null when no container reported one */
+  exitCode: number | null;
+  reason: string;
+  message: string;
+  at: string;
+}
+
+/**
+ * Attempts of upgrade jobs that ended without success (Release status.failedAttempts, Lifecycle Manager
+ * 0.3.1-e3p.13), the newest first. Such an attempt is not a failed upgrade: the job starts again by itself. Before,
+ * a node that lost power during its upgrade was reported nowhere, and the pods were gone at the end (RUN-D).
+ */
+export function failedAttempts(release: any): FailedAttempt[] {
+  const list = release?.status?.failedAttempts;
+
+  if (!Array.isArray(list) || !isObserved(release)) {
+    return [];
+  }
+
+  return list.filter((a: any) => !!a?.node).map((a: any) => ({
+    node:      `${ a.node }`,
+    plan:      `${ a.plan || '' }`,
+    pod:       `${ a.pod || '' }`,
+    container: `${ a.container || '' }`,
+    exitCode:  Number.isInteger(a.exitCode) ? a.exitCode : null,
+    reason:    `${ a.reason || '' }`,
+    message:   `${ a.message || '' }`,
+    at:        `${ a.at || '' }`,
+  })).reverse();
+}
+
 export interface ReleaseProgress {
   /** The Release carries a progress value for its current spec */
   present: boolean;
@@ -956,6 +1069,11 @@ export interface ReadinessFacts {
   releaseApi?: boolean | undefined;
   /** Nodes of the workload cluster (raw objects), to see whether every node a Plan selects has got it. Optional. */
   nodes?: any[] | null;
+  /**
+   * catchUp() of the cluster's Release. While machines are brought to the applied release the Lifecycle Manager
+   * has plans open, and they are its work, not Rancher's set-up (RUN-D, finding 8). Optional.
+   */
+  catchUp?: CatchUp;
 }
 
 export interface ReadinessCheck {
@@ -970,6 +1088,11 @@ export interface ReadinessCheck {
 export interface Readiness {
   state: ReadinessState;
   checks: ReadinessCheck[];
+  /**
+   * Why the state is 'waiting': 'catchUp' when the only thing in the way is the Lifecycle Manager bringing
+   * machines that joined later to the applied release (0.7.11), else 'setup' (Rancher after the import).
+   */
+  because?: 'setup' | 'catchUp';
 }
 
 /**
@@ -1150,14 +1273,30 @@ export function upgradeReadiness(f: ReadinessFacts): Readiness {
       }
     });
 
-    checks.push({
-      key: 'plans', passed: waiting.length === 0, code: waiting.length === 0 ? 'ok' : 'applying', params: { plans: waiting.join('; '), count: f.plans.length }
-    });
+    if (f.catchUp?.present) {
+      // Open plans are the catch-up of the applied release: said as that. An upgrade waits for it either way.
+      checks.push({
+        key:    'plans',
+        passed: false,
+        code:   f.catchUp.failed ? 'catchUpFailed' : 'catchUp',
+        params: {
+          plans: waiting.join('; '), count: f.plans.length, nodes: f.catchUp.nodes.join(', '), nodeCount: f.catchUp.nodes.length
+        }
+      });
+    } else {
+      checks.push({
+        key: 'plans', passed: waiting.length === 0, code: waiting.length === 0 ? 'ok' : 'applying', params: { plans: waiting.join('; '), count: f.plans.length }
+      });
+    }
   }
 
   const all = checks.map((c) => c.passed);
+  const verdict: ReadinessState = all.includes(false) ? 'waiting' : (all.every((x) => x === true) ? 'ready' : 'unknown');
+  const failing = checks.filter((c) => c.passed === false);
 
-  return { state: all.includes(false) ? 'waiting' : (all.every((x) => x === true) ? 'ready' : 'unknown'), checks };
+  return {
+    state: verdict, checks, because: verdict !== 'waiting' ? undefined : (failing.every((c) => c.key === 'plans' && c.code.startsWith('catchUp')) ? 'catchUp' : 'setup')
+  };
 }
 
 /**

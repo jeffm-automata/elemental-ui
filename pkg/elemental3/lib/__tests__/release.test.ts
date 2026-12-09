@@ -1,5 +1,5 @@
 import {
-  DEFAULT_ROLLOUT, RETRY_ANNOTATION, catchUp, isMissingRight, isWebhookRefusal, refusalReason, targetFor, appliedVersion, buildRelease, clusterPreflight, compareVersions, maxControlPlaneConcurrency, nodeFacts, releaseProgress, retryPatch, rolloutOf, rolloutProblems, rolloutSpec, upgradeFailure, offeredReleases, parseManifestRef, parseVersion, pickedText, preflight, preflightPassed, planPendingNodes, runningByPool, runningKubernetes, selects,
+  DEFAULT_ROLLOUT, RETRY_ANNOTATION, catchUp, failedAttempts, fitRollout, giveUp, isMissingRight, isWebhookRefusal, refusalReason, targetFor, appliedVersion, buildRelease, clusterPreflight, compareVersions, maxControlPlaneConcurrency, nodeFacts, releaseProgress, retryPatch, rolloutOf, rolloutProblems, rolloutSpec, upgradeFailure, offeredReleases, parseManifestRef, parseVersion, pickedText, preflight, preflightPassed, planPendingNodes, runningByPool, runningKubernetes, selects,
   upgradePhases, upgradeReadiness, upgradeState
 } from '../release';
 import webhookOrder from './webhook-order.json';
@@ -1005,5 +1005,180 @@ describe('a pre-flight check without a verdict, and machines that catch up', () 
     expect(releaseProgress(r).percent).toBe(100);
     expect(catchUp({ ...r, status: { ...r.status, catchUp: undefined } }).present).toBe(false);
     expect(catchUp(null).present).toBe(false);
+  });
+});
+
+// 0.7.11 (C3e): findings 2, 8 and 10 of the second full lab run (reports/RUND.md).
+describe('what the second full lab run found', () => {
+  const waiting = (applied: string, checks: any[], extra: any = {}) => ({
+    metadata: { name: 'c1', generation: 2 },
+    spec:     {
+      version: '1.37.2-32.1-e3p.5', registry: 'reg.example/e3p/rke2-manifest', workerConcurrency: 2
+    },
+    status: {
+      observedGeneration: 2,
+      version:            applied,
+      conditions:         [{
+        type: 'Applied', status: 'False', reason: 'InProgress'
+      }, {
+        type: 'PreflightPassed', status: 'False', reason: 'Pending'
+      }],
+      preflight: {
+        version: '1.37.2-32.1-e3p.5', passed: false, checks
+      },
+      ...extra,
+    }
+  });
+  const pending = [{
+    name: 'NodeDiskSpace', state: 'Pending', message: 'a second reading has to agree'
+  }];
+  const failed = [{
+    name: 'NodeDiskSpace', state: 'Failed', message: 'node cp1 has 4.4 GiB free'
+  }];
+
+  it('gives up an upgrade that waits before its start by setting the applied release again', () => {
+    for (const checks of [pending, failed]) {
+      expect(giveUp(waiting('1.37.2-31.2-e3p.5', checks))).toStrictEqual({
+        how: 'setApplied', target: '1.37.2-32.1-e3p.5', applied: '1.37.2-31.2-e3p.5', patch: { spec: { version: '1.37.2-31.2-e3p.5', registry: 'reg.example/e3p/rke2-manifest' } }
+      });
+    }
+  });
+
+  it('sets the repository the applied release came from when the catalog knows it', () => {
+    const known: any[] = [
+      {
+        version: '1.37.2-31.2-e3p.5', registry: 'other.example/releases', source: 'catalog'
+      },
+      {
+        version: '1.37.2-32.1-e3p.5', registry: 'reg.example/e3p/rke2-manifest', source: 'catalog'
+      },
+    ];
+
+    expect(giveUp(waiting('1.37.2-31.2-e3p.5', failed), known).patch).toStrictEqual({ spec: { version: '1.37.2-31.2-e3p.5', registry: 'other.example/releases' } });
+    known.push({
+      version: '1.37.2-31.2-e3p.5', registry: 'reg.example/e3p/rke2-manifest', source: 'catalog'
+    });
+    expect(giveUp(waiting('1.37.2-31.2-e3p.5', failed), known).patch.spec.registry).toBe('reg.example/e3p/rke2-manifest');
+  });
+
+  it('deletes the first Release of a cluster, which has nothing to go back to', () => {
+    expect(giveUp(waiting('', pending))).toMatchObject({ how: 'delete', target: '1.37.2-32.1-e3p.5' });
+    expect(giveUp(waiting('', pending)).patch).toBeUndefined();
+  });
+
+  it('offers nothing once the checks have passed, for an applied release, and without a Release', () => {
+    const started = waiting('1.37.2-31.2-e3p.5', [{
+      name: 'NodeDiskSpace', state: 'Passed', message: 'ok'
+    }]);
+
+    started.status.preflight.passed = true;
+    expect(giveUp(started).how).toBe('');
+    expect(giveUp(null).how).toBe('');
+    expect(giveUp({
+      metadata: { generation: 1 },
+      spec:     { version: '1.0.0' },
+      status:   {
+        observedGeneration: 1,
+        version:            '1.0.0',
+        conditions:         [{
+          type: 'Applied', status: 'True', reason: 'Succeeded'
+        }]
+      }
+    }).how).toBe('');
+    // The checks of another generation say nothing about this one
+    expect(giveUp({ ...waiting('1.0.0', failed), metadata: { generation: 3 } }).how).toBe('');
+  });
+
+  it('lists the attempts that ended without success, the newest first', () => {
+    const r = {
+      metadata: { generation: 2 },
+      spec:     { version: '1.37.2-32.1-e3p.5' },
+      status:   {
+        observedGeneration: 2,
+        failedAttempts:     [
+          {
+            node: 'cp-5cwzq', plan: 'elemental-os-control-plane-16-1', pod: 'apply-a', container: 'upgrade', exitCode: 137, reason: 'ContainerStatusUnknown', message: 'The container could not be located when the pod was terminated', at: '2026-12-08T22:45:12Z'
+          },
+          {
+            node: 'cp-4hppz', plan: 'elemental-os-control-plane-16-1', pod: 'apply-b', reason: 'NodeLost', at: '2026-12-09T00:24:33Z'
+          },
+          { pod: 'no-node' },
+        ]
+      }
+    };
+
+    expect(failedAttempts(r)).toStrictEqual([
+      {
+        node: 'cp-4hppz', plan: 'elemental-os-control-plane-16-1', pod: 'apply-b', container: '', exitCode: null, reason: 'NodeLost', message: '', at: '2026-12-09T00:24:33Z'
+      },
+      {
+        node: 'cp-5cwzq', plan: 'elemental-os-control-plane-16-1', pod: 'apply-a', container: 'upgrade', exitCode: 137, reason: 'ContainerStatusUnknown', message: 'The container could not be located when the pod was terminated', at: '2026-12-08T22:45:12Z'
+      },
+    ]);
+    expect(failedAttempts({ ...r, metadata: { generation: 3 } })).toStrictEqual([]);
+    expect(failedAttempts(null)).toStrictEqual([]);
+  });
+
+  it('lowers options taken over from the last upgrade to what the cluster has now', () => {
+    const last = {
+      ...DEFAULT_ROLLOUT, workerConcurrency: 2, controlPlaneConcurrency: 1
+    };
+
+    expect(fitRollout(last, 3, 1)).toStrictEqual({
+      rollout: { ...last, workerConcurrency: 1 },
+      lowered: [{
+        field: 'workerConcurrency', from: 2, to: 1
+      }]
+    });
+    expect(rolloutProblems(fitRollout(last, 3, 1).rollout, 3, 1)).toStrictEqual([]);
+    expect(fitRollout(last, 3, 2).lowered).toStrictEqual([]);
+    // Node counts not known: nothing is changed
+    expect(fitRollout(last, 0, 0)).toStrictEqual({ rollout: last, lowered: [] });
+    // A control plane that shrank from five to three
+    expect(fitRollout({ ...last, controlPlaneConcurrency: 2 }, 3, 2).lowered).toStrictEqual([{
+      field: 'controlPlaneConcurrency', from: 2, to: 1
+    }]);
+  });
+
+  it('says that machines are catching up, not that Rancher is setting up the cluster', () => {
+    const ready = {
+      wantedChart: '110.0.0',
+      app:         {
+        metadata: { labels: { 'catalog.cattle.io/cluster-repo-name': 'rancher-charts' } }, spec: { chart: { metadata: { version: '110.0.0' } } }, status: { summary: { state: 'deployed' } }
+      },
+      deployment: {
+        metadata: { generation: 1 },
+        spec:     { replicas: 1, template: { spec: { containers: [{ image: 'suc:1' }] } } },
+        status:   {
+          observedGeneration: 1, updatedReplicas: 1, availableReplicas: 1, replicas: 1
+        }
+      },
+      plans: [{ metadata: { name: 'elemental-os-worker-16-1' }, status: { applying: ['md-0-x'], conditions: [{ type: 'Complete', status: 'False' }] } }],
+    };
+    const during = upgradeReadiness({
+      ...ready,
+      catchUp: {
+        present: true, nodes: ['md-0-x'], message: 'OS: Plan elemental-os-worker-16-1 is currently applying on: [md-0-x]', failed: false, since: ''
+      }
+    });
+
+    expect(during.state).toBe('waiting');
+    expect(during.because).toBe('catchUp');
+    expect(during.checks.find((c) => c.key === 'plans')).toMatchObject({
+      passed: false, code: 'catchUp', params: { nodes: 'md-0-x', nodeCount: 1 }
+    });
+
+    // The same open plan without a catch-up is Rancher's set-up, as before
+    const setup = upgradeReadiness(ready);
+
+    expect(setup.because).toBe('setup');
+    expect(setup.checks.find((c) => c.key === 'plans')?.code).toBe('applying');
+
+    // Something else is in the way as well: the reason stays the set-up
+    expect(upgradeReadiness({
+      ...ready, deployment: null, catchUp: catchUp({ metadata: { generation: 1 }, status: { observedGeneration: 1, catchUp: { nodes: ['a'], message: 'm' } } })
+    }).because).toBe('setup');
+    // Ready: no reason
+    expect(upgradeReadiness({ ...ready, plans: [] }).because).toBeUndefined();
   });
 });

@@ -283,3 +283,15 @@ create one machine that restores the snapshot from the bucket before RKE2 starts
   the blocked banner.
 - **`status.catchUp`**: machines that joined after the release was applied and are being brought to it are shown
   under the release as such; the release stays "applied" at 100%.
+
+## After the second full lab run (0.7.11)
+
+- **Give up an upgrade that has not started.** While the Lifecycle Manager's checks hold an upgrade (failed, or no
+  verdict yet), "Give up the upgrade to X" sets the applied release again, or deletes the Release when it is the
+  cluster's first. Needs Lifecycle Manager 0.3.1-e3p.13; an older one refuses and the page shows its reason.
+- **Catch-up is not "Rancher is still setting up".** While machines that joined later are brought to the applied
+  release, the readiness box says so.
+- **Options of the last upgrade follow the cluster.** "2 workers at the same time" from the last upgrade is lowered
+  when the pool has shrunk, with a line that says so, instead of keeping Upgrade disabled.
+- **Attempts that ended without success** (`status.failedAttempts`) are listed under the release: node, time,
+  container, exit code and reason.

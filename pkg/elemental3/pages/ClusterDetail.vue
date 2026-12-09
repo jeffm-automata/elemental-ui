@@ -14,7 +14,7 @@ import {
 } from '../lib/status';
 import {
   DEFAULT_ROLLOUT, RELEASE_API, appliedVersion, buildRelease, catchUp, clusterPreflight, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed, releaseProgress,
-  isMissingRight, refusalReason, retryPatch, rolloutOf, rolloutProblems, targetFor, upgradeFailure,
+  failedAttempts, fitRollout, giveUp, isMissingRight, refusalReason, retryPatch, rolloutOf, rolloutProblems, targetFor, upgradeFailure,
   pickedText, runningByPool, upgradePhases, upgradeReadiness, upgradeState, SUC_CHART_SETTING, SUC_NAME, SUC_NAMESPACE
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
@@ -172,6 +172,8 @@ export default {
       // How nodes are taken out of service for the upgrade (J-UPGRADE-04); filled from the cluster's Release when it has one
       rollout:            { ...DEFAULT_ROLLOUT },
       rolloutFrom:        '',
+      rolloutLowered:     [],
+      giveUpAsk:          false,
       // Disk images of the cluster's Harvester (for the node image of the applied release); null: not read or not readable
       harvesterImages:    null,
       harvesterImagesFor: '',
@@ -876,8 +878,31 @@ export default {
       }
 
       return upgradeReadiness({
-        ...this.readinessFacts, releaseApi: this.releaseApi, nodes: this.nodes
+        ...this.readinessFacts, releaseApi: this.releaseApi, nodes: this.nodes, catchUp: this.lcmCatchUp
       });
+    },
+
+    /** Title and explanation of the readiness box: the reason for waiting is not always Rancher's set-up */
+    readinessText() {
+      return this.readiness && this.readiness.state === 'waiting' && this.readiness.because === 'catchUp' ? 'catchUp' : (this.readiness ? this.readiness.state : '');
+    },
+
+    /** Attempts of upgrade jobs that ended without success and were tried again (Release status.failedAttempts) */
+    lcmFailedAttempts() {
+      return failedAttempts(this.release);
+    },
+
+    /** How the upgrade that waits before its start can be given up (lib/release.ts, giveUp) */
+    giveUpPlan() {
+      return giveUp(this.release, this.knownReleases);
+    },
+
+    /** Control plane and worker node counts as the cluster reports them now; 0 = not known */
+    nodeCounts() {
+      const nodes = this.nodeList || [];
+      const cp = nodes.filter((n) => /control-plane|etcd/.test(n.roles)).length;
+
+      return { cp, workers: nodes.length - cp };
     },
 
     preflightChecks() {
@@ -885,7 +910,8 @@ export default {
       // Where the picker does not read the catalog there is nothing to say and the check is left out.
       const entry = this.releasesFrom === 'catalog' ? (this.picked || null) : undefined;
 
-      return preflight(this.nodeList, this.release, this.target, this.dryRunFor === this.targetText ? this.dryRunError : undefined, this.currentRelease?.version, this.readiness ? this.readiness.state : 'unknown', entry);
+      return preflight(this.nodeList, this.release, this.target, this.dryRunFor === this.targetText ? this.dryRunError : undefined, this.currentRelease?.version, this.readiness ? this.readiness.state : 'unknown', entry)
+        .map((c) => (c.key === 'settled' ? { ...c, params: { ...c.params, because: this.readinessText === 'catchUp' ? 'catchUp' : 'setup' } } : c));
     },
 
     /** What is wrong with the rollout options as typed; empty when they can be sent */
@@ -964,7 +990,17 @@ export default {
       if (neu && key !== this.rolloutFrom && !this.showRollout) {
         this.rolloutFrom = key;
         this.rollout = rolloutOf(neu);
+        this.rolloutLowered = [];
+        this.fitInheritedRollout();
       }
+      if (!this.giveUpPlan.how) {
+        this.giveUpAsk = false;
+      }
+    },
+
+    // The pool may have shrunk since the options were written: options nobody is looking at follow the cluster
+    nodeCounts() {
+      this.fitInheritedRollout();
     },
 
     rancherReady(neu, old) {
@@ -2089,6 +2125,49 @@ export default {
       this.busy = '';
     },
 
+    /** Options taken over from the Release and not on screen are lowered to what the cluster has now */
+    fitInheritedRollout() {
+      if (this.showRollout) {
+        return;
+      }
+      const fitted = fitRollout(this.rollout, this.nodeCounts.cp, this.nodeCounts.workers);
+
+      if (fitted.lowered.length) {
+        this.rolloutLowered = [...this.rolloutLowered.filter((l) => !fitted.lowered.some((n) => n.field === l.field)), ...fitted.lowered];
+        this.rollout = fitted.rollout;
+      }
+    },
+
+    /**
+     * Give up an upgrade the Lifecycle Manager's checks hold before its start: the applied release is set again
+     * (one merge patch), or the cluster's first Release is deleted. Nothing was changed on the cluster.
+     */
+    async giveUpUpgrade() {
+      const plan = this.giveUpPlan;
+
+      if (this.busy || !this.release || !plan.how) {
+        return;
+      }
+      this.busy = 'giveUp';
+      this.actionError = '';
+      try {
+        const r = this.release;
+        const path = `${ this.releasePath(r) }/${ r.metadata.name }`;
+
+        if (plan.how === 'delete') {
+          await this.workload('delete', path);
+          this.release = null;
+        } else {
+          this.release = await this.workload('patch', path, plan.patch, 'application/merge-patch+json');
+        }
+        this.giveUpAsk = false;
+        await this.loadWorkload();
+      } catch (e) {
+        this.actionError = this.t('elemental3.giveUp.failed', { error: refusalReason(errorText(e)) }, true);
+      }
+      this.busy = '';
+    },
+
     /**
      * Retry after the Lifecycle Manager gave up (J-UPGRADE-06): one annotation on the Release. No version
      * changes and no new upgrade starts; the Lifecycle Manager starts its three retries of the failed node again.
@@ -2711,6 +2790,14 @@ export default {
           >{{ t(showRollout ? 'elemental3.rollout.hide' : 'elemental3.rollout.show') }}</a>
           <span class="text-muted e3-small ml-10">{{ t('elemental3.rollout.summary', { workers: rollout.workerConcurrency, controlPlanes: rollout.controlPlaneConcurrency, drain: rollout.drain ? 'on' : 'off', minutes: rollout.drainTimeoutMinutes }, true) }}</span>
           <div
+            v-for="l in rolloutLowered"
+            :key="l.field"
+            class="text-muted e3-small"
+            :data-testid="`elemental3-rollout-lowered-${ l.field }`"
+          >
+            {{ t(`elemental3.rollout.lowered.${ l.field }`, { from: l.from, to: l.to }, true) }}
+          </div>
+          <div
             v-if="showRollout"
             class="e3-rollout mt-5"
           >
@@ -2781,13 +2868,13 @@ export default {
               class="icon"
               :class="readiness.state === 'ready' ? 'icon-checkmark text-success' : 'icon-warning text-warning'"
             />
-            <b>{{ t(`elemental3.readiness.title.${ readiness.state }`) }}</b>
+            <b>{{ t(`elemental3.readiness.title.${ readinessText }`) }}</b>
           </div>
           <p
             v-if="readiness.state !== 'ready'"
             class="mb-5"
           >
-            {{ t(`elemental3.readiness.explain.${ readiness.state }`) }}
+            {{ t(`elemental3.readiness.explain.${ readinessText }`) }}
           </p>
           <ul class="e3-checks">
             <li
@@ -2873,6 +2960,29 @@ export default {
             </span>
           </div>
           <div
+            v-if="lcmFailedAttempts.length"
+            class="mb-10"
+            data-testid="elemental3-failed-attempts"
+            :data-count="lcmFailedAttempts.length"
+          >
+            <b>{{ t('elemental3.failedAttempts.title', { count: lcmFailedAttempts.length }, true) }}</b>
+            <span class="text-muted e3-small">{{ t(upgradeRunning ? 'elemental3.failedAttempts.running' : 'elemental3.failedAttempts.over') }}</span>
+            <ul class="e3-checks">
+              <li
+                v-for="a in lcmFailedAttempts"
+                :key="`${ a.pod }/${ a.container }`"
+                :data-testid="`elemental3-failed-attempt-${ a.node }`"
+              >
+                <i class="icon icon-warning text-warning" />
+                {{ t(a.container ? 'elemental3.failedAttempts.container' : 'elemental3.failedAttempts.pod', { node: a.node, time: short(a.at), plan: a.plan, container: a.container, exitCode: a.exitCode === null ? '?' : a.exitCode, reason: a.reason || '-' }, true) }}
+                <span
+                  v-if="a.message"
+                  class="text-muted e3-small"
+                >{{ a.message }}</span>
+              </li>
+            </ul>
+          </div>
+          <div
             v-if="lcmCatchUp.present"
             class="mb-10"
             data-testid="elemental3-catch-up"
@@ -2945,6 +3055,44 @@ export default {
               data-testid="elemental3-cluster-preflight-pending"
               :label="t('elemental3.clusterPreflight.pending', { version: lcmPreflight.version })"
             />
+            <div
+              v-if="giveUpPlan.how"
+              class="mb-10"
+              data-testid="elemental3-give-up"
+              :data-how="giveUpPlan.how"
+            >
+              <button
+                v-if="!giveUpAsk"
+                type="button"
+                class="btn btn-sm role-secondary"
+                :disabled="!!busy"
+                data-testid="elemental3-give-up-ask"
+                @click="giveUpAsk = true"
+              >
+                {{ t('elemental3.giveUp.ask', { version: giveUpPlan.target }) }}
+              </button>
+              <template v-else>
+                <span class="mr-10">{{ t(`elemental3.giveUp.confirm.${ giveUpPlan.how }`, { version: giveUpPlan.target, applied: giveUpPlan.applied }, true) }}</span>
+                <button
+                  type="button"
+                  class="btn btn-sm role-primary mr-5"
+                  :disabled="!!busy"
+                  data-testid="elemental3-give-up-confirm"
+                  @click="giveUpUpgrade"
+                >
+                  {{ t('elemental3.giveUp.yes') }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm role-secondary"
+                  :disabled="!!busy"
+                  data-testid="elemental3-give-up-cancel"
+                  @click="giveUpAsk = false"
+                >
+                  {{ t('elemental3.giveUp.no') }}
+                </button>
+              </template>
+            </div>
             <ul class="e3-checks">
               <li
                 v-for="c in lcmPreflight.checks"
