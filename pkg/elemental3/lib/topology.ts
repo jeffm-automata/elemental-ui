@@ -633,6 +633,59 @@ export function compareKubernetes(a: string, b: string): number {
   return 0;
 }
 
+// ---- Rebuild of the control plane after upgrades in place (restore page; design/clusterclass.md section 4a) ----
+
+export interface RebuildVersionGap {
+  /** Kubernetes version new machines of the cluster are made with (the Cluster's topology version) */
+  made: string;
+  /** Newest Kubernetes version the cluster is known to run, or to have run when its snapshots were listed */
+  runs: string;
+}
+
+/**
+ * The unsafe case of a rebuild: a class-made cluster that was upgraded IN PLACE ACROSS A MINOR VERSION.
+ *
+ * A rebuild after the loss of every control plane machine makes the new machines from what the Cluster names: the
+ * image and the version it was created with, or last upgraded to by replacement. An upgrade in place changes
+ * neither. The rebuilt control plane would start that older Kubernetes on etcd data written by the newer one. Across
+ * a minor version Kubernetes does not support that. A plain cluster has a cure (its control plane template can be
+ * pointed at another image); a class-made cluster has none until it is upgraded by replacement once.
+ *
+ * `ran` is every version the caller knows of, in any order, unreadable entries allowed: the kubelets of the nodes,
+ * those the Machine objects record (readable while the cluster is not), and the releases applied in place (a
+ * release is named after the Kubernetes version it contains: 1.37.2-32.1 holds v1.37.2).
+ *
+ * null: not class-made, nothing readable, or no minor version between them (a patch version apart rebuilt twice
+ * in the lab on plain clusters; the existing "release behind" text covers it).
+ */
+export function rebuildVersionGap(cluster: any, ran: (string | null | undefined)[] | null | undefined): RebuildVersionGap | null {
+  if (!isClassMade(cluster)) {
+    return null;
+  }
+  const made = `${ cluster?.spec?.topology?.version || '' }`;
+  const from = kubernetesParts(made);
+
+  if (!from) {
+    return null;
+  }
+  let runs = '';
+
+  for (const v of ran || []) {
+    const text = `${ v || '' }`.trim();
+
+    if (kubernetesParts(text) && (!runs || compareKubernetes(text, runs) > 0)) {
+      runs = text;
+    }
+  }
+  const to = kubernetesParts(runs);
+
+  if (!to || to[0] < from[0] || (to[0] === from[0] && to[1] <= from[1])) {
+    return null;
+  }
+
+  return { made, runs };
+}
+
 /**
  * Whether a class-made cluster can be upgraded to `target` by replacing every machine, and the change that does
  * it. The checks are rule 3 of the design note (section 5):

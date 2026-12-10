@@ -50,3 +50,49 @@ describe('restore texts (0.7.6)', () => {
     }
   });
 });
+
+
+// 0.7.17: a cluster made from a template that was upgraded in place across a minor version has no safe rebuild
+// (design/clusterclass.md section 4a). The page says so in three places and offers the way out where there is one.
+describe('restore texts (0.7.17): the unsafe rebuild of a cluster made from a template', () => {
+  const page: string = fs.readFileSync(path.join(__dirname, '..', '..', 'pages', 'ClusterDetail.vue'), 'utf8');
+
+  it('each text names both versions and says that Kubernetes does not support it and that it was not tried', () => {
+    for (const k of ['standing', 'lost', 'confirm']) {
+      const t: string = l10n.classGap[k];
+
+      expect(t).toContain('{made}');
+      expect(t).toContain('{runs}');
+      expect(t).toContain('made from a template');
+      expect(t).toContain('in place across a minor version');
+      expect(t).toContain('Kubernetes does not support that');
+      expect(t).toContain('has not been tried in the lab');
+    }
+  });
+
+  it('the standing text says that a restore in place is not affected and names the upgrade by replacement as the way out', () => {
+    expect(l10n.classGap.standing).toContain('Restoring a snapshot in place is not affected');
+    expect(l10n.classGap.standing).toContain('upgrade the cluster once by replacing every machine');
+    // the words of the choice on the upgrade form, so that the user finds it
+    const replace = yaml.load(fs.readFileSync(path.join(__dirname, '..', '..', 'l10n', 'en-us.yaml'), 'utf8')).elemental3.replaceUpgrade.choice.split(',')[0];
+
+    expect(l10n.classGap.standing).toContain(replace);
+  });
+
+  it('the text of a lost control plane does not name the way out that needs a control plane, and says why the rebuild stays offered', () => {
+    expect(l10n.classGap.lost).not.toContain('upgrade the cluster once');
+    expect(l10n.classGap.lost).toContain('The rebuild is still offered');
+  });
+
+  it('the page shows the three texts from one fact, and the rebuild is not blocked by it', () => {
+    expect(page).toContain('rebuildVersionGap(this.cluster, [...kubelets, ...recorded, appliedVersion(this.release), this.snapshotRecord?.release])');
+    for (const [id, key] of [['elemental3-restore-class-gap', 'standing'], ['elemental3-lost-class-gap', 'lost'], ['elemental3-lost-confirm-class-gap', 'confirm']]) {
+      expect(page).toContain(`data-testid="${ id }"`);
+      expect(page).toContain(`t('elemental3.restore.classGap.${ key }', classRebuildGap)`);
+    }
+    // the standing banner gives way to the panel of a lost control plane
+    expect(page).toContain('v-if="classRebuildGap && !controlPlaneLost"');
+    // a warning, not a refusal: the buttons depend on lostBlock as before
+    expect(page).not.toMatch(/:disabled="[^"]*classRebuildGap/);
+  });
+});

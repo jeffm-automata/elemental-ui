@@ -406,3 +406,24 @@ machine is being replaced. An upgrade in place is not started on these clusters 
 it names `upgradeStrategy: InPlace` so that a Release left at `Replace` does not stay that way.
 
 Not built: a view that upgrades several clusters in one action (design in the project's `design/clusterclass.md`).
+
+## The restore page warns about the one unsafe rebuild of a cluster made from a template (0.7.17)
+
+Unit-tested and built; **not run against a management cluster**.
+
+A cluster made from a ClusterClass that was upgraded **in place across a minor version** of Kubernetes cannot be
+rebuilt safely after the loss of every control plane machine: the new machines are made with the version and the node
+image the Cluster names, which an upgrade in place does not move, so an older Kubernetes would start on the newer data
+of the snapshot. A plain cluster has a cure (its control plane template); a class-made cluster has none until it is
+upgraded once by replacing its machines.
+
+- **Fact** (`lib/topology.ts`, `rebuildVersionGap`): the Cluster has a class, and the newest Kubernetes version the
+  page knows the cluster to run or to have run is a minor (or major) version above `spec.topology.version`. What it
+  reads: the kubelets of the nodes, the kubelets the Machine objects record (readable while the cluster is lost), the
+  Release applied in place, and the release of the copied snapshot list. A release is read as the Kubernetes version
+  it is named after (`1.37.2-32.1-e3p.7` holds 1.37.2).
+- **Where it shows:** a warning banner on the Snapshots tab while the cluster is healthy, with the way out (upgrade by
+  replacement); a red paragraph in the panel of a lost control plane; a red line in the confirmation of a rebuild.
+- **It warns, it does not refuse.** A rebuild stays possible: there may be no other way to the data.
+- A patch version apart gives no new warning (the existing "release behind" line covers it); a restore in place is
+  not affected and the banner says so.

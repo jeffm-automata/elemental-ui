@@ -4,7 +4,7 @@ import {
 import {
   CLASS_CREATE, CLASS_LABEL, CLASS_VERSION_ANNOTATION, KNOWN_VARIABLES, TEMPLATE_NAMESPACE, autoReplaceTopology, buildClassObjects, classOption,
   classOptions, classRefOf, classVariables, compareKubernetes, fixedField, isClassMade, needsCloudConfig, nodeImageBlocked, poolHealthCheck,
-  relabelTopology,
+  rebuildVersionGap, relabelTopology,
   releaseStrategy, replacePlan, replaceProgress, replaceRelease, resizeTopology, rotateTopology, scaleTopology, scheduleTopology,
   topologyPoolLabels, topologyPoolName, topologyRotation, withFixedValues
 } from '../topology';
@@ -590,5 +590,60 @@ describe('upgrade by replacing every machine', () => {
       done: true, replaced: 2, total: 2, message: ''
     });
     expect(replaceProgress(c, []).done).toBe(false);
+  });
+});
+
+
+// ---- 0.7.17: the unsafe rebuild of a class-made cluster (design/clusterclass.md section 4a) ----
+
+describe('rebuildVersionGap: a class-made cluster that was upgraded in place across a minor version', () => {
+  const made = (version: string, classRef: any = { name: 'elemental3-harvester', namespace: 'e3p-templates' }) => ({
+    metadata: { name: 'c1', namespace: 'tenant' },
+    spec:     { topology: { classRef, version } },
+  });
+
+  it('warns when a node runs a newer minor version than the one new machines are made with', () => {
+    expect(rebuildVersionGap(made('v1.36.4+rke2r1'), ['v1.37.2+rke2r1', 'v1.37.2+rke2r1'])).toStrictEqual({ made: 'v1.36.4+rke2r1', runs: 'v1.37.2+rke2r1' });
+  });
+
+  it('takes the newest of everything it is given, and reads a release as the Kubernetes version it is named after', () => {
+    // mid-upgrade: one node ahead; the Machines and the copied snapshot list say less
+    expect(rebuildVersionGap(made('v1.36.4+rke2r1'), ['v1.36.4+rke2r1', 'v1.37.2+rke2r1', 'v1.36.4+rke2r1'])?.runs).toBe('v1.37.2+rke2r1');
+    // the cluster is lost: no node can be read; the Machines still record their kubelets
+    expect(rebuildVersionGap(made('v1.36.4+rke2r1'), [undefined, null, '', 'v1.37.1+rke2r2'])?.runs).toBe('v1.37.1+rke2r2');
+    // only the release of the copied snapshot list is known
+    expect(rebuildVersionGap(made('v1.36.4+rke2r1'), ['1.37.2-32.1-e3p.7'])).toStrictEqual({ made: 'v1.36.4+rke2r1', runs: '1.37.2-32.1-e3p.7' });
+    expect(rebuildVersionGap(made('v1.37.2+rke2r1'), ['1.37.2-32.1-e3p.7', '1.37.2-31.2-e3p.7'])).toBeNull();
+  });
+
+  it('does not warn within one minor version: a patch apart is the case the page already describes', () => {
+    expect(rebuildVersionGap(made('v1.37.1+rke2r1'), ['v1.37.2+rke2r1'])).toBeNull();
+    expect(rebuildVersionGap(made('v1.37.2+rke2r1'), ['v1.37.2+rke2r2'])).toBeNull();
+    expect(rebuildVersionGap(made('v1.37.2+rke2r1'), ['v1.37.2+rke2r1'])).toBeNull();
+  });
+
+  it('does not warn after an upgrade by replacement, which moves the version the Cluster names', () => {
+    expect(rebuildVersionGap(made('v1.37.2+rke2r1'), ['v1.37.2+rke2r1', 'v1.36.4+rke2r1'])).toBeNull();
+    // a replacement that is under way: the Cluster names the target, the nodes are still behind
+    expect(rebuildVersionGap(made('v1.38.0+rke2r1'), ['v1.37.2+rke2r1'])).toBeNull();
+  });
+
+  it('does not warn on a cluster whose objects were written one by one: its control plane template can be changed', () => {
+    expect(rebuildVersionGap({ metadata: { name: 'c1' }, spec: {} }, ['v1.37.2+rke2r1'])).toBeNull();
+    expect(rebuildVersionGap(made('v1.36.4+rke2r1', null), ['v1.37.2+rke2r1'])).toBeNull();
+    expect(rebuildVersionGap(null, ['v1.37.2+rke2r1'])).toBeNull();
+  });
+
+  it('says nothing when it cannot read a version, on either side', () => {
+    expect(rebuildVersionGap(made(''), ['v1.37.2+rke2r1'])).toBeNull();
+    expect(rebuildVersionGap(made('latest'), ['v1.37.2+rke2r1'])).toBeNull();
+    expect(rebuildVersionGap(made('v1.36.4+rke2r1'), [])).toBeNull();
+    expect(rebuildVersionGap(made('v1.36.4+rke2r1'), null)).toBeNull();
+    expect(rebuildVersionGap(made('v1.36.4+rke2r1'), ['unknown', undefined])).toBeNull();
+  });
+
+  it('counts a major version as well', () => {
+    expect(rebuildVersionGap(made('v1.40.0+rke2r1'), ['v2.0.0+rke2r1'])?.runs).toBe('v2.0.0+rke2r1');
+    expect(rebuildVersionGap(made('v2.0.0+rke2r1'), ['v1.40.3+rke2r1'])).toBeNull();
   });
 });

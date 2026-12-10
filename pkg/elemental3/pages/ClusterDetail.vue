@@ -20,7 +20,7 @@ import {
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
 import { nodeImagePlan, nodeImagesOfRelease } from '../lib/nodeimage';
 import {
-  autoReplaceTopology, classRefOf, nodeImageBlocked, relabelTopology, releaseStrategy, replacePlan, replaceProgress, replaceRelease, resizeTopology,
+  autoReplaceTopology, classRefOf, nodeImageBlocked, rebuildVersionGap, relabelTopology, releaseStrategy, replacePlan, replaceProgress, replaceRelease, resizeTopology,
   rotateTopology, scaleTopology, scheduleTopology, topologyPoolName
 } from '../lib/topology';
 import {
@@ -607,6 +607,19 @@ export default {
       const created = this.createdFrom?.version || '';
 
       return ran && ran !== created ? { ran, created } : null;
+    },
+
+    /**
+     * The unsafe rebuild (lib/topology.ts, rebuildVersionGap): the cluster was made from a template and upgraded in
+     * place across a minor version, so a rebuilt control plane would start an older Kubernetes on newer data. Read
+     * from everything that says what the cluster runs or ran: the nodes, the Machine objects (they stay readable
+     * when the cluster is lost), the Release applied in place and the release of the copied snapshot list.
+     */
+    classRebuildGap() {
+      const kubelets = this.nodeList ? this.nodeList.map((n) => n.kubelet) : [];
+      const recorded = (this.machines || []).map((m) => m?.status?.nodeInfo?.kubeletVersion);
+
+      return rebuildVersionGap(this.cluster, [...kubelets, ...recorded, appliedVersion(this.release), this.snapshotRecord?.release]);
     },
 
     /**
@@ -4188,6 +4201,13 @@ export default {
             >
               {{ lostBlockText }}
             </p>
+            <p
+              v-if="classRebuildGap"
+              class="text-error"
+              data-testid="elemental3-lost-class-gap"
+            >
+              <b>{{ t('elemental3.restore.classGap.lost', classRebuildGap) }}</b>
+            </p>
             <template v-if="lostBlock !== 'noS3Target' && lostBlock !== 'deleting'">
               <p
                 v-if="snapshotRecord"
@@ -4282,6 +4302,13 @@ export default {
                     data-testid="elemental3-lost-release-behind"
                   >
                     <b>{{ t(lostReleaseBehind.created ? 'elemental3.restore.lost.confirm.releaseBehind' : 'elemental3.restore.lost.confirm.releaseBehindUnknown', lostReleaseBehind) }}</b>
+                  </li>
+                  <li
+                    v-if="classRebuildGap"
+                    class="text-error"
+                    data-testid="elemental3-lost-confirm-class-gap"
+                  >
+                    <b>{{ t('elemental3.restore.classGap.confirm', classRebuildGap) }}</b>
                   </li>
                   <li>{{ t('elemental3.restore.lost.confirm.measured') }}</li>
                   <li>{{ t('elemental3.restore.lost.confirm.ifItFails') }}</li>
@@ -4445,6 +4472,12 @@ export default {
               </ul>
             </div>
           </Banner>
+          <Banner
+            v-if="classRebuildGap && !controlPlaneLost"
+            color="warning"
+            data-testid="elemental3-restore-class-gap"
+            :label="t('elemental3.restore.classGap.standing', classRebuildGap)"
+          />
           <Banner
             v-if="activeRestore && (!rancherReady || snapshotsError)"
             color="info"

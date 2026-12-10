@@ -1117,6 +1117,13 @@ describe('what the second full lab run found', () => {
     ]);
     expect(failedAttempts({ ...r, metadata: { generation: 3 } })).toStrictEqual([]);
     expect(failedAttempts(null)).toStrictEqual([]);
+    // After a clean upgrade the field is ABSENT, not an empty list (the controller's list is omitempty; lab run L11c):
+    // absent, null and empty all mean that no attempt failed.
+    const clean = { metadata: { generation: 2 }, status: { observedGeneration: 2, version: '1.37.2-32.1-e3p.7' } };
+
+    expect(failedAttempts(clean)).toStrictEqual([]);
+    expect(failedAttempts({ ...clean, status: { ...clean.status, failedAttempts: null } })).toStrictEqual([]);
+    expect(failedAttempts({ ...clean, status: { ...clean.status, failedAttempts: [] } })).toStrictEqual([]);
   });
 
   it('lowers options taken over from the last upgrade to what the cluster has now', () => {
