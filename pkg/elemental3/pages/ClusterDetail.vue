@@ -24,7 +24,7 @@ import {
   rotateTopology, scaleTopology, scheduleTopology, topologyPoolName
 } from '../lib/topology';
 import {
-  credentialState, makeIdentity, recordIdentityPatch, recordedIdentity, renewedIdentity
+  credentialState, identityCleanup, makeIdentity, recordIdentityPatch, recordedIdentity, renewedIdentity, KUBECONFIG_COLLECTION
 } from '../lib/credential';
 import { deleteCalls, requestOptions } from '../lib/request';
 import {
@@ -199,6 +199,10 @@ export default {
       busy:               '',
       actionError:        '',
       confirmDelete:      false,
+      // The identity of a cluster whose delete was sent from this page: deleted when the cluster is gone (lib/credential.ts, identityCleanup)
+      identityPending:    null,
+      identityNote:       '',
+      identityColor:      'info',
       // Pool key of the scale-down waiting for confirmation
       confirmScaleDown:   '',
       // Name of the machine whose replacement waits for confirmation
@@ -1183,6 +1187,9 @@ export default {
         if (httpStatus(e) === 404) {
           this.notFound = true;
           this.cluster = null;
+          if (this.identityPending) {
+            await this.removeIdentity();
+          }
         } else {
           this.loadError = errorText(e);
         }
@@ -2490,9 +2497,54 @@ export default {
     },
 
     /**
+     * The cluster is gone: delete the identity the create form made for it (one Rancher Kubeconfig object, which takes
+     * its token with it), after reading it back and checking it is that identity (lib/credential.ts, identityCleanup).
+     * Runs once; a failure is said on the page with what is left, never retried in a loop.
+     */
+    async removeIdentity() {
+      const id = this.identityPending;
+
+      this.identityPending = null;
+      // A name that is not a Kubeconfig's is not even read
+      let plan = identityCleanup(id, null);
+
+      if (plan.skip !== 'notRecorded') {
+        let current = null;
+
+        try {
+          current = await this.request('get', `${ KUBECONFIG_COLLECTION }/${ id.kubeconfig }`);
+        } catch (e) {
+          current = null;
+        }
+        try {
+          plan = identityCleanup(id, current);
+        } catch (e) {
+          plan = { skip: 'notTheFormsIdentity', name: id.kubeconfig };
+        }
+      }
+      if (plan.url) {
+        try {
+          await this.request('delete', plan.url);
+          this.identityColor = 'success';
+          this.identityNote = this.t('elemental3.detail.identityDeleted', { name: plan.name }, true);
+        } catch (e) {
+          this.identityColor = 'warning';
+          this.identityNote = this.t('elemental3.detail.identityLeft', {
+            name: plan.name, time: this.short(id.expiresAt) || '?', error: errorText(e)
+          }, true);
+        }
+
+        return;
+      }
+      this.identityColor = plan.skip === 'gone' ? 'info' : 'warning';
+      this.identityNote = this.t(`elemental3.detail.identitySkip.${ plan.skip }`, { name: plan.name, time: this.short(id.expiresAt) || '?' }, true);
+    },
+
+    /**
      * Delete, confirmed. The writes are exactly those of deleteCalls (lib/request.ts): LoadBalancer Services of the
      * cluster first (with Harvester as its cloud provider), then the Cluster, then the cloud provider's service
-     * account on Harvester. Nothing here touches a Rancher token or the user's session.
+     * account on Harvester. Nothing here touches a Rancher token or the user's session. When the Cluster is gone, the
+     * identity the form made for it is deleted on its own (removeIdentity, 0.7.18).
      */
     async deleteCluster() {
       this.busy = 'delete';
@@ -2509,6 +2561,11 @@ export default {
             services = [];
           }
         }
+        // Read before the delete: the objects that record the identity go with the cluster
+        const recorded = recordedIdentity(this.classMade ? this.cluster : this.infra);
+        const identity = recorded.kubeconfig ? {
+          kubeconfig: recorded.kubeconfig, token: recorded.token?.name || '', harvesterClusterId: this.harvesterId(), expiresAt: recorded.expiresAt
+        } : null;
         const calls = deleteCalls({
           clusterPath:        `${ MGMT_API }${ objectPath(API.cluster, this.namespace, this.name) }`,
           cloudProvider,
@@ -2561,6 +2618,13 @@ export default {
         }
         if (notes.length) {
           this.actionError = notes.join(' ');
+        }
+        // Not now: Cluster API still needs the identity to remove the machines and the load balancer on Harvester.
+        // load() deletes it once the Cluster is gone (404), if this page is still open then.
+        this.identityPending = identity;
+        if (identity) {
+          this.identityColor = 'info';
+          this.identityNote = this.t('elemental3.detail.identityPending', { name: identity.kubeconfig, time: this.short(identity.expiresAt) || '?' }, true);
         }
         this.confirmDelete = false;
         await this.load();
@@ -2747,6 +2811,12 @@ export default {
       color="error"
       data-testid="elemental3-detail-action-error"
       :label="actionError"
+    />
+    <Banner
+      v-if="identityNote"
+      :color="identityColor"
+      data-testid="elemental3-detail-identity"
+      :label="identityNote"
     />
 
     <template v-if="cluster">

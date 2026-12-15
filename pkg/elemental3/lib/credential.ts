@@ -190,3 +190,59 @@ export async function makeIdentity(harvesterCluster: any, post: (url: string, da
     kubeconfig, name: '', expiresAt: ''
   };
 }
+
+/**
+ * What the cluster page may delete of a cluster's identity once the cluster is gone (0.7.18; reports/L14.md: the
+ * form's 30-day identity outlived the delete). The identity is a Rancher Kubeconfig object the logged-in user made
+ * for the Harvester cluster; deleting it deletes the token Rancher made for it (one DELETE in the lab, both read back
+ * 404). Nothing owns it: it is a Rancher object outside any namespace, so neither an owner reference to the Cluster
+ * nor Cluster API removes it.
+ *
+ * Only ever this one object, only by the name the cluster recorded, and only when the object Rancher shows now is
+ * what the form made: a kubeconfig for exactly the cluster's Harvester (the form asks for that one cluster and no
+ * default entry) and, where Rancher lists the tokens it holds, holding the recorded token. Never a token, a Secret
+ * or the session: the session token is not a token of a Kubeconfig object.
+ */
+export interface RecordedForCleanup {
+  /** The Kubeconfig object's name, from the identity annotations (IDENTITY_KUBECONFIG_ANNOTATION) */
+  kubeconfig: string;
+  /** The token's name as recorded: ext/<name> or <name>; '' when not recorded */
+  token: string;
+  /** The Rancher id of the Harvester cluster the identity is for */
+  harvesterClusterId: string;
+}
+
+export type IdentityCleanup = { url: string; name: string } | { skip: 'notRecorded' | 'gone' | 'notTheFormsIdentity'; name: string };
+
+export const KUBECONFIG_NAME = /^kubeconfig-[a-z0-9]{1,58}$/;
+
+/**
+ * The DELETE to make (url), or why none is made. `current` is the Kubeconfig object as Rancher shows it now (GET by
+ * name), or null when it cannot be read (deleted already, or not this user's).
+ */
+export function identityCleanup(recorded: RecordedForCleanup | null, current: any): IdentityCleanup {
+  const name = `${ recorded?.kubeconfig || '' }`.trim();
+
+  if (!recorded || !KUBECONFIG_NAME.test(name) || !recorded.harvesterClusterId) {
+    return { skip: 'notRecorded', name };
+  }
+  if (!current) {
+    return { skip: 'gone', name };
+  }
+  const clusters = current?.spec?.clusters;
+  const tokens = current?.status?.tokens;
+  const bare = `${ recorded.token || '' }`.replace(/^ext\//, '');
+  const same = current?.metadata?.name === name && Array.isArray(clusters) && clusters.length === 1 && clusters[0] === recorded.harvesterClusterId &&
+    (!Array.isArray(tokens) || !bare || tokens.includes(bare));
+
+  if (!same) {
+    return { skip: 'notTheFormsIdentity', name };
+  }
+  const url = `${ KUBECONFIG_COLLECTION }/${ name }`;
+
+  if (/\/logout|\/v3\/tokens|ext\.cattle\.io\.tokens?\b|secrets/i.test(url) || url !== `/v1/ext.cattle.io.kubeconfigs/${ name }`) {
+    throw new Error('refusing to build an identity cleanup that reaches anything but the one Kubeconfig object');
+  }
+
+  return { url, name };
+}

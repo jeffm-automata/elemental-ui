@@ -427,3 +427,23 @@ upgraded once by replacing its machines.
 - **It warns, it does not refuse.** A rebuild stays possible: there may be no other way to the data.
 - A patch version apart gives no new warning (the existing "release behind" line covers it); a restore in place is
   not affected and the banner says so.
+
+## The cluster's Harvester credential goes with the cluster (0.7.18)
+
+Unit-tested and built; **not run against a management cluster**.
+
+The create form makes the provider's credential as a Rancher Kubeconfig object of the logged-in user (30 days, for the
+Harvester cluster). Nothing owned it: it is a Rancher object outside any namespace, so neither an owner reference to the
+Cluster nor Cluster API removes it, and it stayed valid for its full lifetime after the cluster was deleted (lab run L14).
+
+- **When:** after Delete on the cluster page, once the Cluster object is gone (the page reads it every refresh). Not at
+  the Delete itself: Cluster API needs the credential to remove the machines and the load balancer on Harvester.
+- **What:** one `DELETE /v1/ext.cattle.io.kubeconfigs/<name>`, the name recorded on the cluster
+  (`elemental.suse.com/identity-kubeconfig`, read before the delete). Rancher deletes the Kubeconfig's token with it.
+- **Only after a check** (`lib/credential.ts`, `identityCleanup`): the object is read back by name and must be a
+  kubeconfig for exactly the cluster's Harvester and, where Rancher lists its tokens, hold the recorded token. Anything
+  else is left and the page says so. The call can reach nothing but that one Kubeconfig object; `deleteCalls` (the
+  Delete itself) still touches no Rancher object.
+- **If the page is closed before the cluster is gone**, the credential stays until it expires; the page says that when
+  the delete starts. A cluster deleted by `kubectl` keeps the same behaviour as before.
+- Not changed: "Renew the credential" makes a new Kubeconfig and leaves the previous one until it expires.
