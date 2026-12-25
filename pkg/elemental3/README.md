@@ -447,3 +447,27 @@ Cluster nor Cluster API removes it, and it stayed valid for its full lifetime af
 - **If the page is closed before the cluster is gone**, the credential stays until it expires; the page says that when
   the delete starts. A cluster deleted by `kubectl` keeps the same behaviour as before.
 - Not changed: "Renew the credential" makes a new Kubeconfig and leaves the previous one until it expires.
+
+## Rollout controls and chart values in three interactions (0.7.19)
+
+Unit-tested; **not built and not run against a management cluster** (task C54 ran beside a lab run and built nothing).
+
+- **Drain every node.** Under "Drain each node before it is upgraded" a second box, "Also the only node of a role",
+  writes `spec.drainEveryNode: true` (Lifecycle Manager 0.3.1-e3p.21 and later). Without it the Lifecycle Manager does
+  not drain the only control plane node of a 1 + 2 cluster or the only worker of a 3 + 1 cluster: their pods are
+  stopped by the reboot, which J-UPGRADE-04's "with drain on, no pod is killed without eviction" does not allow. It is
+  written only with the drain on (the webhook refuses it together with `disableDrain`), and removed with `null` when the
+  user unticks it on a Release that has it. The summary line says "drain on for every node".
+- **Picker: a skipped Kubernetes minor version is not offered** (J-UPGRADE-09). A catalog entry whose Kubernetes is
+  more than one minor above the lowest version a node runs (or, without nodes, above the catalog's version of the
+  current release) is listed under "Not offered", reason "its Kubernetes skips a minor version". The Lifecycle
+  Manager's webhook refuses the same target when it is typed.
+- **Chart values: tab, type, Apply.** The rows of the Chart values tab are the editors: typing into a chart's row makes
+  it the chart being changed (the others are locked until Apply or Cancel). The difference to the chart's current values
+  is shown under the row as it is typed, and about 0.7 s after the typing stops the change is sent as a dry run
+  (`?dryRun=All`, API server and the Lifecycle Manager's webhook). Apply sits in the row and is enabled only when the
+  dry run accepted exactly the text in the field (`lib/components.ts`, `valuesApplyState`); a later keystroke voids the
+  verdict. The review of 0.7.0 to 0.7.18 is kept, on the same page, without its own button: 6 interactions from the
+  cluster list (the cluster, Chart values, Edit values, type, Review change, Apply) become 4, of which 3 on the cluster
+  page (Chart values, type, Apply). Refused values are still shown with the webhook's or Helm's error and stay in the
+  field for correction.

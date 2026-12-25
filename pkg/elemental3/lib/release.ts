@@ -330,7 +330,27 @@ export interface ReleaseOption {
 
 export interface OfferedRelease extends ReleaseOption {
   /** Why this release is not a valid target; '' when it is offered */
-  blocked: '' | 'notNewer' | 'notComparable' | 'otherLineage' | 'withdrawn';
+  blocked: '' | 'notNewer' | 'notComparable' | 'otherLineage' | 'withdrawn' | 'skippedMinor';
+}
+
+/** Major and minor of a Kubernetes version ('v1.37.2+rke2r1' -> [1, 37]); null when it has none. */
+export function kubernetesMinor(version: string | undefined | null): [number, number] | null {
+  const m = /^v?(\d+)\.(\d+)/.exec(`${ version || '' }`.trim());
+
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/**
+ * Whether a release with Kubernetes `target` skips a minor version for a cluster on `current`: the same major and a
+ * minor more than one above. Unknown versions skip nothing (the Lifecycle Manager's webhook decides then).
+ * The webhook's rule (SkippedMinor in internal/upgradepath of the Lifecycle Manager) compares with the lowest
+ * version a node runs; the page passes that when it knows the nodes, else the Kubernetes of the current release.
+ */
+export function skipsMinor(target: string | undefined, current: string | undefined): boolean {
+  const t = kubernetesMinor(target);
+  const c = kubernetesMinor(current);
+
+  return !!t && !!c && t[0] === c[0] && t[1] > c[1] + 1;
 }
 
 /**
@@ -340,9 +360,10 @@ export interface OfferedRelease extends ReleaseOption {
  * (`currentLineage`) and the candidate; otherwise it is the name of the manifest repository. The rest
  * is returned with the reason, so the page can say why it is not offered instead of silently hiding it.
  * A release the catalog marks as withdrawn is not offered even when it is newer and of the same lineage.
- * Same rule as `Reachable` in the catalog controller (internal/catalog/reach.go of the Lifecycle Manager).
+ * Same rule as `Reachable` in the catalog controller (internal/catalog/reach.go of the Lifecycle Manager), plus
+ * (C54) a release whose Kubernetes skips a minor version of `currentKubernetes` is not offered either.
  */
-export function offeredReleases(known: ReleaseOption[], current: ReleaseRef | null, currentLineage = ''): OfferedRelease[] {
+export function offeredReleases(known: ReleaseOption[], current: ReleaseRef | null, currentLineage = '', currentKubernetes = ''): OfferedRelease[] {
   const seen: string[] = [];
   const out: OfferedRelease[] = [];
 
@@ -375,6 +396,11 @@ export function offeredReleases(known: ReleaseOption[], current: ReleaseRef | nu
     if (!blocked && k.withdrawn) {
       blocked = 'withdrawn';
     }
+    // More than one Kubernetes minor version ahead (C54, J-UPGRADE-09): Kubernetes does not support the skip and the
+    // Lifecycle Manager refuses it; the catalog knows the target's Kubernetes version
+    if (!blocked && currentKubernetes && skipsMinor(k.kubernetes, currentKubernetes)) {
+      blocked = 'skippedMinor';
+    }
     out.push({ ...k, blocked });
   });
 
@@ -400,8 +426,14 @@ export interface Rollout {
   workerConcurrency: number;
   /** Control plane nodes upgraded at the same time */
   controlPlaneConcurrency: number;
-  /** Nodes are drained before their upgrade (the Lifecycle Manager still skips the drain of a role with one node) */
+  /** Nodes are drained before their upgrade (the Lifecycle Manager skips the drain of a role with one node unless drainEveryNode) */
   drain: boolean;
+  /**
+   * Drain also the only node of a role (the only control plane node, the only worker): Release field drainEveryNode,
+   * Lifecycle Manager 0.3.1-e3p.21 and later. Left out (undefined) when off, so that options of a Release written before
+   * stay what they were.
+   */
+  drainEveryNode?: boolean;
   /** Minutes a node is given to evict its workloads */
   drainTimeoutMinutes: number;
 }
@@ -470,6 +502,7 @@ export function rolloutOf(release: any): Rollout {
     controlPlaneConcurrency: Number(spec.controlPlaneConcurrency) >= 1 ? Number(spec.controlPlaneConcurrency) : DEFAULT_ROLLOUT.controlPlaneConcurrency,
     drain:                   spec.disableDrain !== true,
     drainTimeoutMinutes:     minutes ? Number(minutes[1]) : DEFAULT_ROLLOUT.drainTimeoutMinutes,
+    ...(spec.drainEveryNode === true && spec.disableDrain !== true ? { drainEveryNode: true } : {}),
   };
 }
 
@@ -569,6 +602,8 @@ export function rolloutSpec(r: Rollout, existing?: any): Record<string, any> {
   put('workerConcurrency', Number(r.workerConcurrency), Number(r.workerConcurrency) === DEFAULT_ROLLOUT.workerConcurrency);
   put('controlPlaneConcurrency', Number(r.controlPlaneConcurrency), Number(r.controlPlaneConcurrency) === DEFAULT_ROLLOUT.controlPlaneConcurrency);
   put('disableDrain', true, r.drain);
+  // Only with drain on: the webhook refuses drainEveryNode together with disableDrain
+  put('drainEveryNode', true, !(r.drain && r.drainEveryNode));
   put('drainTimeout', `${ Number(r.drainTimeoutMinutes) }m`, Number(r.drainTimeoutMinutes) === DEFAULT_ROLLOUT.drainTimeoutMinutes);
 
   return out;

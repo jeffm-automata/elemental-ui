@@ -461,6 +461,12 @@ elemental3:
     effectiveNote: 'What the chart is installed with now, beyond its own defaults: the values of the release with yours on top.'
     editNote: 'Checked here: that the text is YAML with keys at the top. Whether the chart accepts the values is decided by the chart when the Lifecycle Manager upgrades it; a refusal is shown on this tab and the values can be corrected.'
     reviewTitle: 'Your values for {chart}: lines with - are removed, lines with + are added'
+    typeHere: 'Type values for {chart} here (YAML); the change is checked with the cluster as you type'
+    check:
+      unchanged: 'The values are the ones the cluster has. Change them above to apply new ones.'
+      invalid: 'Correct the values above.'
+      checking: 'Checking the change with the cluster (a dry run: nothing is written)…'
+      refused: 'The cluster does not accept this change; it cannot be applied.'
     reviewWhat: 'Apply writes these values to the Release of the cluster. The Lifecycle Manager then upgrades chart {chart} (version {version} stays) with them. No node is restarted, and no other chart is touched.'
     reviewRemove: 'Apply removes your values from the Release of the cluster. The Lifecycle Manager then upgrades chart {chart} (version {version} stays) to the values of the release alone. No node is restarted, and no other chart is touched.'
     refused: 'The cluster does not accept this change: {error}'
@@ -574,6 +580,7 @@ elemental3:
       notComparable: version cannot be compared with the current one
       otherLineage: another lineage than the current release
       withdrawn: withdrawn from the release catalog by its administrator
+      skippedMinor: its Kubernetes skips a minor version (upgrade to a release with the next minor first)
     pickedWithdrawn: '{version} was withdrawn from the release catalog and cannot be started from this page. Reason given: {reason} Choose a release that is offered.'
     currentWithdrawn: 'The release this cluster runs, {version}, was withdrawn from the release catalog. Reason given: {reason} The cluster keeps working and the release stays available; upgrade to a release that is offered.'
     noReason: '(none).'
@@ -746,13 +753,14 @@ elemental3:
   rollout:
     show: 'Upgrade options'
     hide: 'Hide upgrade options'
-    summary: '{workers, plural, =1 {1 worker} other {# workers}} and {controlPlanes, plural, =1 {1 control plane node} other {# control plane nodes}} at a time, drain {drain, select, on {on, {minutes} min} other {off}}'
+    summary: '{workers, plural, =1 {1 worker} other {# workers}} and {controlPlanes, plural, =1 {1 control plane node} other {# control plane nodes}} at a time, drain {drain, select, every {on for every node, {minutes} min} on {on, {minutes} min} other {off}}'
     workerConcurrency: 'Worker nodes at the same time'
     controlPlaneConcurrency: 'Control plane nodes at the same time'
     drain: 'Drain each node before it is upgraded'
+    drainEveryNode: 'Also the only node of a role (the only control plane node, the only worker)'
     drainTimeout: 'Drain timeout (minutes)'
     drainTimeoutMinutes: 'Drain timeout (minutes)'
-    note: 'These options belong to the Release that "Upgrade" writes. A node that is not drained is cordoned only: its pods are stopped by the reboot. With one node in a role the Lifecycle Manager does not drain that role (there is nowhere to move its pods). Control plane concurrency and the drain timeout need Lifecycle Manager 0.3.1-e3p.9 or later in the target release.'
+    note: 'These options belong to the Release that "Upgrade" writes. A node that is not drained is cordoned only: its pods are stopped by the reboot, except the Rancher cluster agent, which is moved to another node first. With one node in a role the Lifecycle Manager does not drain that role unless "Also the only node of a role" is ticked; the other nodes then need room for its pods. Control plane concurrency and the drain timeout need Lifecycle Manager 0.3.1-e3p.9 or later in the target release, draining the only node of a role 0.3.1-e3p.21 or later.'
     lowered:
       workerConcurrency: 'The last upgrade ran {from} worker nodes at the same time; the cluster has {to, plural, =1 {1 worker node} other {# worker nodes}} now, so {to} is used.'
       controlPlaneConcurrency: 'The last upgrade ran {from} control plane nodes at the same time; with the control plane nodes the cluster has now at most {to} can be away, so {to} is used.'

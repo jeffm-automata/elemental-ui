@@ -83,6 +83,19 @@ export function staleSources(items: any[]): string[] {
 }
 
 /**
+ * Kubernetes version of the cluster's current release, looked up in the catalog ('' when unknown).
+ */
+export function currentKubernetes(current: ReleaseRef | null, known: ReleaseOption[]): string {
+  if (!current?.version) {
+    return '';
+  }
+  const same = (known || []).filter((k) => k.version === current.version && !!k.kubernetes);
+  const here = same.find((k) => k.registry === `${ current.registry || '' }`.replace(/^oci:\/\//, ''));
+
+  return (here || same[0])?.kubernetes || '';
+}
+
+/**
  * Lineage of the cluster's current release, looked up in the catalog: the entry with the same version,
  * preferring the one from the same repository. '' when the catalog does not hold the current release.
  */
@@ -188,7 +201,7 @@ export interface NotOfferedGroup {
  * that would otherwise be offered come first: they are the ones a user may be looking for.
  */
 export function notOfferedGroups(offered: OfferedRelease[], currentVersion = '', show = 3): NotOfferedGroup[] {
-  const order: OfferedRelease['blocked'][] = ['withdrawn', 'otherLineage', 'notComparable', 'notNewer'];
+  const order: OfferedRelease['blocked'][] = ['withdrawn', 'skippedMinor', 'otherLineage', 'notComparable', 'notNewer'];
 
   return order.map((blocked) => {
     const versions = [...new Set((offered || []).filter((o) => o.blocked === blocked && o.version !== currentVersion).map((o) => o.version))];

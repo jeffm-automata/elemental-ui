@@ -316,3 +316,44 @@ export function componentChange(release: any): ComponentChange {
 
   return active ? { state: 'inProgress', message: `${ active.message || '' }` } : { state: 'pending', message: '' };
 }
+
+/**
+ * Where a typed change of chart values stands on the cluster page (C54, J-MANAGE-08: "UI steps <= 3"). The values
+ * are typed into the chart's row on the Chart values tab; the difference is shown under it as it is typed, and the
+ * API server and the Lifecycle Manager's webhook judge the change in a dry run a moment after the typing stops.
+ * Apply is offered only in state 'ready': the dry run accepted exactly the text that is in the field now. So the
+ * review of 0.7.0 to 0.7.18 is kept, on the same page, without its own button: tab, type, Apply.
+ */
+export type ValuesApplyState = 'unchanged' | 'invalid' | 'checking' | 'refused' | 'ready';
+
+export interface ValuesApplyInput {
+  /** The typed values differ from the chart's custom values */
+  changed: boolean;
+  /** The typed text is not a values mapping (parseValues gave an error) */
+  invalid: boolean;
+  /** The text in the field now */
+  text: string;
+  /** The text the last dry run judged; null when none has been made since the last change */
+  checkedText: string | null;
+  /** A dry run is under way */
+  checking: boolean;
+  /** What the dry run refused with; '' when it accepted */
+  refusal: string;
+}
+
+export function valuesApplyState(i: ValuesApplyInput): ValuesApplyState {
+  if (i.invalid) {
+    return 'invalid';
+  }
+  if (!i.changed) {
+    return 'unchanged';
+  }
+  if (i.checking || i.checkedText === null || i.checkedText !== i.text) {
+    return 'checking';
+  }
+
+  return i.refusal ? 'refused' : 'ready';
+}
+
+/** How long after the last keystroke the dry run is made, in milliseconds. */
+export const VALUES_CHECK_DELAY_MS = 700;

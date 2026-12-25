@@ -28,7 +28,7 @@ import {
 } from '../lib/credential';
 import { deleteCalls, requestOptions } from '../lib/request';
 import {
-  CATALOG_PATH, catalogLabel, componentText, currentLineage, knownReleases, notOfferedGroups, pickedRelease, withdrawnReason
+  CATALOG_PATH, catalogLabel, componentText, currentKubernetes, currentLineage, knownReleases, notOfferedGroups, pickedRelease, withdrawnReason
 } from '../lib/catalog';
 import {
   DEFAULT_UNHEALTHY_MINUTES, MHC_API, SNAPSHOT_FILES_PATH, SNAPSHOT_JOB_LABEL, SNAPSHOT_JOB_NAMESPACE, controlPlaneReplaceGuard,
@@ -38,7 +38,7 @@ import {
   SNAPSHOT_DELETE_LABEL, onDemandSnapshots, pemCertificates, s3CaSecret, snapshotDeleteJob, snapshotDeletes, validSnapshotName
 } from '../lib/manage';
 import {
-  HELM_CHARTS_PATH, componentChange, componentConfigPatch, componentRows, componentsOnly, configureBlock, diffLines, parseValues, sameValues, valuesText
+  HELM_CHARTS_PATH, VALUES_CHECK_DELAY_MS, componentChange, componentConfigPatch, componentRows, componentsOnly, configureBlock, diffLines, parseValues, sameValues, valuesApplyState, valuesText
 } from '../lib/components';
 import {
   REBUILD_PHASES, RESTORE_API, RESTORE_PHASES, SNAPSHOT_RECORD_ANNOTATION, confirmed, controlPlaneHealth, durationText, lastUpgradeTime, lostBlock, notPickedUp,
@@ -155,11 +155,14 @@ export default {
       helmCharts:            null,
       helmChartsError:       '',
       helmChartsRead:        0,
-      // Chart whose values are being edited, the text in the form, and the step: 'edit' or 'review'
+      // Chart whose values are being edited (typed into its row), the text, and the dry run of that text (C54: no
+      // separate review step; the difference and the dry run's verdict show under the row while typing)
       valuesChart:           '',
       valuesText:            '',
-      valuesStep:            'edit',
       valuesDryRun:          '',
+      valuesCheckedText:     null,
+      valuesChecking:        false,
+      valuesTimer:           null,
       valuesEffective:       false,
       // Pool key whose machine size is being edited, and the values in the form
       resizing:              '',
@@ -234,6 +237,7 @@ export default {
 
   beforeUnmount() {
     clearInterval(this.timer);
+    clearTimeout(this.valuesTimer);
   },
 
   computed: {
@@ -742,9 +746,26 @@ export default {
       return !!this.editedComponent && !this.typedValues.error && !sameValues(this.typedValues.values, this.editedComponent.custom);
     },
 
-    /** What the review step shows: the user's values of the chart before and after, line by line */
+    /** The user's values of the chart before and after, line by line, shown under the row while typing */
     valuesDiff() {
       return this.editedComponent && !this.typedValues.error ? diffLines(this.editedComponent.customText, valuesText(this.typedValues.values)) : [];
+    },
+
+    /** 'unchanged' | 'invalid' | 'checking' | 'refused' | 'ready': Apply is offered only when 'ready' */
+    valuesState() {
+      return valuesApplyState({
+        changed:     this.valuesChanged,
+        invalid:     !!this.typedValues.error,
+        text:        this.valuesText,
+        checkedText: this.valuesCheckedText,
+        checking:    this.valuesChecking,
+        refusal:     this.valuesDryRun,
+      });
+    },
+
+    /** Values can be typed into the rows: a Release exists, nothing blocks a change, the user may write it */
+    valuesEditable() {
+      return !this.configureBlock && !this.releaseDenied;
     },
 
     endpoint() {
@@ -784,7 +805,17 @@ export default {
     },
 
     offered() {
-      return offeredReleases(this.knownReleases, this.currentRelease, currentLineage(this.currentRelease, this.knownReleases));
+      return offeredReleases(this.knownReleases, this.currentRelease, currentLineage(this.currentRelease, this.knownReleases), this.lowestKubernetes);
+    },
+
+    /**
+     * The Kubernetes version a skipped minor is judged against (C54): the lowest one a node runs, as the Lifecycle
+     * Manager's webhook does; the catalog's word on the current release when the nodes are not known.
+     */
+    lowestKubernetes() {
+      const all = this.running?.all || [];
+
+      return all.length ? all[all.length - 1].version : currentKubernetes(this.currentRelease, this.knownReleases);
     },
 
     releaseOptions() {
@@ -2194,19 +2225,27 @@ export default {
 
     // ---- values of the charts of the release ----
 
-    openValues(component) {
-      this.valuesChart = component.chart;
-      this.valuesText = component.customText;
-      this.valuesStep = 'edit';
+    /** Text typed into a chart's row: that chart is now the one being changed; the dry run follows when typing stops */
+    typeValues(component, text) {
+      if (this.valuesChart !== component.chart) {
+        this.valuesChart = component.chart;
+        this.valuesEffective = false;
+      }
+      this.valuesText = text;
       this.valuesDryRun = '';
-      this.valuesEffective = false;
+      this.valuesCheckedText = null;
+      clearTimeout(this.valuesTimer);
+      this.valuesTimer = setTimeout(() => this.checkValues(), VALUES_CHECK_DELAY_MS);
     },
 
     closeValues() {
+      clearTimeout(this.valuesTimer);
+      this.valuesTimer = null;
       this.valuesChart = '';
       this.valuesText = '';
-      this.valuesStep = 'edit';
       this.valuesDryRun = '';
+      this.valuesCheckedText = null;
+      this.valuesChecking = false;
     },
 
     valuesPatch(dryRun) {
@@ -2217,28 +2256,35 @@ export default {
     },
 
     /**
-     * The review step: the difference is shown, and the API server and the Lifecycle Manager's admission
-     * webhook judge the change without storing it. A Lifecycle Manager that takes other values only with a
-     * new version refuses here, before anything is written.
+     * The review, made by itself: the API server and the Lifecycle Manager's admission webhook judge the typed change
+     * without storing it (a Lifecycle Manager that takes other values only with a new version refuses here). The
+     * verdict belongs to the text it judged; a later keystroke makes it void (valuesApplyState).
      */
-    async reviewValues() {
-      if (this.busy || !this.valuesChanged || this.configureBlock) {
+    async checkValues() {
+      this.valuesTimer = null;
+      if (!this.valuesChanged || this.configureBlock) {
         return;
       }
-      this.busy = 'valuesReview';
-      this.valuesDryRun = '';
+      const text = this.valuesText;
+
+      this.valuesChecking = true;
+      let refusal = '';
+
       try {
         await this.valuesPatch(true);
       } catch (e) {
-        this.valuesDryRun = errorText(e);
+        refusal = errorText(e);
       }
-      this.valuesStep = 'review';
-      this.busy = '';
+      this.valuesChecking = false;
+      if (text === this.valuesText) {
+        this.valuesDryRun = refusal;
+        this.valuesCheckedText = text;
+      }
     },
 
     /** The change: one patch of the Release. The Lifecycle Manager upgrades the chart; no node is visited. */
     async applyValues() {
-      if (this.busy || !this.valuesChanged || this.configureBlock || this.valuesDryRun) {
+      if (this.busy || this.valuesState !== 'ready' || this.configureBlock) {
         return;
       }
       this.busy = 'values';
@@ -3311,7 +3357,7 @@ export default {
             data-testid="elemental3-rollout-toggle"
             @click.prevent="showRollout = !showRollout"
           >{{ t(showRollout ? 'elemental3.rollout.hide' : 'elemental3.rollout.show') }}</a>
-          <span class="text-muted e3-small ml-10">{{ t('elemental3.rollout.summary', { workers: rollout.workerConcurrency, controlPlanes: rollout.controlPlaneConcurrency, drain: rollout.drain ? 'on' : 'off', minutes: rollout.drainTimeoutMinutes }, true) }}</span>
+          <span class="text-muted e3-small ml-10">{{ t('elemental3.rollout.summary', { workers: rollout.workerConcurrency, controlPlanes: rollout.controlPlaneConcurrency, drain: rollout.drain ? (rollout.drainEveryNode ? 'every' : 'on') : 'off', minutes: rollout.drainTimeoutMinutes }, true) }}</span>
           <div
             v-for="l in rolloutLowered"
             :key="l.field"
@@ -3349,6 +3395,15 @@ export default {
                 data-testid="elemental3-rollout-drain"
               >
               {{ t('elemental3.rollout.drain') }}
+            </label>
+            <label class="ml-20">
+              <input
+                v-model="rollout.drainEveryNode"
+                type="checkbox"
+                :disabled="!rollout.drain"
+                data-testid="elemental3-rollout-drain-every-node"
+              >
+              {{ t('elemental3.rollout.drainEveryNode') }}
             </label>
             <label>{{ t('elemental3.rollout.drainTimeout') }}
               <input
@@ -4853,14 +4908,28 @@ export default {
                     <td>{{ c.version }}</td>
                     <td>{{ c.namespace }}</td>
                     <td data-testid="elemental3-component-custom">
-                      <pre
-                        v-if="c.customText"
-                        class="e3-values"
-                      >{{ c.customText }}</pre>
-                      <span
-                        v-else
-                        class="text-muted"
-                      >{{ t('elemental3.components.noCustom') }}</span>
+                      <textarea
+                        v-if="valuesEditable"
+                        :value="valuesChart === c.chart ? valuesText : c.customText"
+                        :rows="valuesChart === c.chart ? 10 : Math.min(10, Math.max(2, c.customText.split('\n').length + 1))"
+                        spellcheck="false"
+                        class="e3-values-input"
+                        :placeholder="t('elemental3.components.typeHere', { chart: c.chart })"
+                        :disabled="!!busy || (!!valuesChart && valuesChart !== c.chart)"
+                        :aria-label="t('elemental3.components.yours', { chart: c.chart })"
+                        data-testid="elemental3-component-values"
+                        @input="typeValues(c, $event.target.value)"
+                      />
+                      <template v-else>
+                        <pre
+                          v-if="c.customText"
+                          class="e3-values"
+                        >{{ c.customText }}</pre>
+                        <span
+                          v-else
+                          class="text-muted"
+                        >{{ t('elemental3.components.noCustom') }}</span>
+                      </template>
                       <div
                         v-if="c.secret"
                         class="text-muted e3-small"
@@ -4870,14 +4939,14 @@ export default {
                     </td>
                     <td class="e3-actions">
                       <button
-                        v-if="valuesChart !== c.chart"
+                        v-if="valuesChart === c.chart"
                         type="button"
-                        class="btn btn-sm role-secondary"
-                        :disabled="!!configureBlock || !!busy || !!releaseDenied"
-                        data-testid="elemental3-component-edit"
-                        @click="openValues(c)"
+                        class="btn btn-sm role-primary"
+                        :disabled="valuesState !== 'ready' || !!busy || !!configureBlock"
+                        data-testid="elemental3-component-apply"
+                        @click="applyValues"
                       >
-                        {{ t('elemental3.components.edit') }}
+                        {{ t('elemental3.components.apply') }}
                       </button>
                     </td>
                   </tr>
@@ -4886,67 +4955,13 @@ export default {
                     data-testid="elemental3-component-form"
                   >
                     <td colspan="5">
-                      <template v-if="valuesStep === 'edit'">
-                        <label class="e3-values-label">{{ t('elemental3.components.yours', { chart: c.chart }) }}
-                          <textarea
-                            v-model="valuesText"
-                            rows="10"
-                            spellcheck="false"
-                            class="e3-values-input"
-                            data-testid="elemental3-component-values"
-                          />
-                        </label>
-                        <div
-                          v-if="typedValues.error"
-                          class="text-error"
-                          data-testid="elemental3-component-values-invalid"
-                        >
-                          {{ t(`elemental3.components.invalid.${ typedValues.error }`, { detail: typedValues.detail }, true) }}
-                        </div>
-                        <Banner
-                          v-if="c.lifecycleManager"
-                          color="warning"
-                          :label="t('elemental3.components.lifecycleManager')"
-                        />
-                        <div class="mt-5">
-                          <button
-                            type="button"
-                            class="btn btn-sm role-primary"
-                            :disabled="!valuesChanged || !!busy || !!configureBlock"
-                            data-testid="elemental3-component-review"
-                            @click="reviewValues"
-                          >
-                            {{ t('elemental3.components.review') }}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-sm role-secondary"
-                            @click="closeValues"
-                          >
-                            {{ t('generic.cancel') }}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-sm role-tertiary"
-                            data-testid="elemental3-component-effective-toggle"
-                            @click="valuesEffective = !valuesEffective"
-                          >
-                            {{ t(valuesEffective ? 'elemental3.components.hideEffective' : 'elemental3.components.showEffective') }}
-                          </button>
-                        </div>
-                        <div
-                          v-if="valuesEffective"
-                          data-testid="elemental3-component-effective"
-                        >
-                          <div class="text-muted e3-small mt-5">
-                            {{ t('elemental3.components.effectiveNote') }}
-                          </div>
-                          <pre class="e3-values">{{ c.effectiveText || t('elemental3.components.noEffective') }}</pre>
-                        </div>
-                        <div class="text-muted e3-small mt-5">
-                          {{ t('elemental3.components.editNote') }}
-                        </div>
-                      </template>
+                      <div
+                        v-if="typedValues.error"
+                        class="text-error"
+                        data-testid="elemental3-component-values-invalid"
+                      >
+                        {{ t(`elemental3.components.invalid.${ typedValues.error }`, { detail: typedValues.detail }, true) }}
+                      </div>
                       <template v-else>
                         <b>{{ t('elemental3.components.reviewTitle', { chart: c.chart }) }}</b>
                         <pre
@@ -4958,33 +4973,60 @@ export default {
                           :class="l.op === '+' ? 'e3-diff-add' : (l.op === '-' ? 'e3-diff-del' : '')"
                         >{{ l.op }} {{ l.text }}
 </span><span v-if="!valuesDiff.length">{{ t('elemental3.components.noCustom') }}</span></pre>
-                        <p class="mb-5">
-                          {{ t(typedValues.values ? 'elemental3.components.reviewWhat' : 'elemental3.components.reviewRemove', { chart: c.chart, version: c.version }) }}
-                        </p>
-                        <Banner
-                          v-if="valuesDryRun"
-                          color="error"
-                          data-testid="elemental3-component-refused"
-                          :label="t('elemental3.components.refused', { error: valuesDryRun }, true)"
-                        />
-                        <button
-                          type="button"
-                          class="btn btn-sm role-primary"
-                          :disabled="!valuesChanged || !!busy || !!configureBlock || !!valuesDryRun"
-                          data-testid="elemental3-component-apply"
-                          @click="applyValues"
+                        <p
+                          class="mb-5"
+                          data-testid="elemental3-component-state"
+                          :data-state="valuesState"
                         >
-                          {{ t('elemental3.components.apply') }}
-                        </button>
+                          <template v-if="valuesState === 'ready'">
+                            {{ t(typedValues.values ? 'elemental3.components.reviewWhat' : 'elemental3.components.reviewRemove', { chart: c.chart, version: c.version }) }}
+                          </template>
+                          <template v-else>
+                            {{ t(`elemental3.components.check.${ valuesState }`) }}
+                          </template>
+                        </p>
+                      </template>
+                      <Banner
+                        v-if="valuesState === 'refused'"
+                        color="error"
+                        data-testid="elemental3-component-refused"
+                        :label="t('elemental3.components.refused', { error: valuesDryRun }, true)"
+                      />
+                      <Banner
+                        v-if="c.lifecycleManager"
+                        color="warning"
+                        :label="t('elemental3.components.lifecycleManager')"
+                      />
+                      <div class="mt-5">
                         <button
                           type="button"
                           class="btn btn-sm role-secondary"
-                          data-testid="elemental3-component-back"
-                          @click="valuesStep = 'edit'"
+                          data-testid="elemental3-component-cancel"
+                          @click="closeValues"
                         >
-                          {{ t('elemental3.components.back') }}
+                          {{ t('generic.cancel') }}
                         </button>
-                      </template>
+                        <button
+                          type="button"
+                          class="btn btn-sm role-tertiary"
+                          data-testid="elemental3-component-effective-toggle"
+                          @click="valuesEffective = !valuesEffective"
+                        >
+                          {{ t(valuesEffective ? 'elemental3.components.hideEffective' : 'elemental3.components.showEffective') }}
+                        </button>
+                      </div>
+                      <div
+                        v-if="valuesEffective"
+                        data-testid="elemental3-component-effective"
+                      >
+                        <div class="text-muted e3-small mt-5">
+                          {{ t('elemental3.components.effectiveNote') }}
+                        </div>
+                        <pre class="e3-values">{{ c.effectiveText || t('elemental3.components.noEffective') }}</pre>
+                      </div>
+                      <div class="text-muted e3-small mt-5">
+                        {{ t('elemental3.components.editNote') }}
+                      </div>
                     </td>
                   </tr>
                 </template>
