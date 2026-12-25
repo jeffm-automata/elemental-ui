@@ -471,3 +471,23 @@ Unit-tested; **not built and not run against a management cluster** (task C54 ra
   cluster list (the cluster, Chart values, Edit values, type, Review change, Apply) become 4, of which 3 on the cluster
   page (Chart values, type, Apply). Refused values are still shown with the webhook's or Helm's error and stay in the
   field for correction.
+
+## Imported Elemental 3 clusters (0.7.21)
+
+- **A cluster Rancher did not create.** A cluster installed without Rancher (by hand, or by any tool) and brought in
+  with Rancher's "Import Existing" has no Cluster API objects on the management cluster. The list now also asks every
+  visible Rancher cluster that is not `local`, not a Harvester and not one Rancher Turtles made for Cluster API objects
+  for the Lifecycle Manager's Release collection, through Rancher's cluster proxy (GET only; a cluster that answers 404
+  is asked again every five minutes). Those that answer are listed as imported, with Rancher's name, Kubernetes version
+  and the applied release (`lib/imported.ts`). Their page is `.../elemental3/_imported/<Rancher cluster id>`.
+- **Its page** shows the release, the valid targets of the catalog, the upgrade checks, the rollout options and the
+  upgrade (the same `writeRelease`/`startUpgrade` as for every cluster: one Release in the cluster, through Rancher), and
+  the chart values. Machine pools, scaling, machine replacement, provisioning steps, certificate rotation, snapshots and
+  restore, conditions, events and delete need the Cluster API objects and are not shown; a banner says why. Nothing on
+  the management cluster is read or written for such a cluster.
+- **Without a Release** the page cannot know which release the nodes were installed from. It says so and hints at the
+  catalog releases with the Kubernetes version the nodes run. Choosing the installed release and "Upgrade" records it;
+  a newer one upgrades. The Lifecycle Manager checks the choice against every node's release marker first (check
+  "Installed release") and refuses an older release or another line.
+- **Two text defects (L50):** the check "Installed release" of the Lifecycle Manager had no text and showed its raw
+  key (an unknown check now shows its own name); the rollout note and the failure note showed `&quot;` (escaped twice).

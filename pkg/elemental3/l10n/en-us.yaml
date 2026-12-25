@@ -106,7 +106,7 @@ elemental3:
     fixedAddress: 'Advanced: use a fixed control plane address'
     fixedAddressTooltip: 'No Harvester load balancer is created. kube-vip announces the address you enter from the control plane machines.'
   list:
-    description: 'Cluster API clusters with Elemental 3 nodes on this management cluster. A cluster appears here as soon as it is created, before Rancher has imported it.'
+    description: 'Cluster API clusters with Elemental 3 nodes on this management cluster. A cluster appears here as soon as it is created, before Rancher has imported it. Clusters brought into Rancher with "Import Existing" are listed too when the Elemental Lifecycle Manager runs in them.'
     create: Create
     state: State
     release: Elemental release
@@ -690,6 +690,7 @@ elemental3:
       UpgradePath: 'Upgrade path:'
       RegistryReachable: 'Registry:'
       NodeDiskSpace: 'Disk space on the nodes:'
+      InstalledRelease: 'Installed release:'
   template:
     label: 'Template'
     tooltip: 'A template is a ClusterClass an administrator published. The cluster is then one object, and Cluster API makes and keeps the others. Without a template this form writes the objects one by one, as before.'
@@ -779,6 +780,16 @@ elemental3:
     retry: 'Retry'
     retryRequested: 'Retry asked for at {time}'
     retryFailed: 'The retry could not be asked for: {error}'
+  imported:
+    where: imported
+    badge: 'Imported into Rancher (not created by it)'
+    listNamespace: '(imported)'
+    notFound: 'No imported cluster {name} is visible to your account in Rancher. It may have been removed from Rancher, or you are not a member of it.'
+    note: 'This cluster was imported into Rancher, not created by it, so there are no Cluster API objects for it on the management cluster. Its release, the upgrade and the values of its charts work through Rancher, as for every Elemental 3 cluster. Machine pools, scaling, replacing machines, provisioning steps, snapshots and restore need a cluster created by Rancher and are not shown.'
+    notReady: 'Rancher does not reach this cluster right now (it is not Ready in Rancher). Its release is read once it is.'
+    notElemental3: 'This cluster has no Release API (releases.lifecycle.suse.com): the Elemental Lifecycle Manager is not installed in it, so it is not handled as an Elemental 3 cluster.'
+    noRelease: 'The Lifecycle Manager of this cluster has no Release yet, so the release the nodes were installed from is not known to this page. Choose that release and click "Upgrade" to record it (no node is visited), or choose a newer one to upgrade. Before anything is changed the Lifecycle Manager compares the choice with the release marker on every node and refuses an older release or one of another line (check "Installed release").'
+    candidates: 'Releases in the catalog with the Kubernetes version the nodes run: {versions}.'
 cluster:
   provider:
     elemental3-harvester: Elemental 3 on Harvester

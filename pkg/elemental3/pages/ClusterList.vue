@@ -10,12 +10,15 @@ import { RELEASE_API, appliedVersion, parseManifestRef, runningKubernetes } from
 import { requestOptions } from '../lib/request';
 import { errorText } from '../lib/harvester';
 import { Elemental3HarvesterProvisioner } from '../provisioner';
+import { IMPORTED_NS, importCandidate, importedRows, releaseApiAnswer } from '../lib/imported';
 import { DETAIL_ROUTE, BLANK_CLUSTER } from '../product';
 
 const MGMT_API = '/k8s/clusters/local';
 const OWNER_LABEL = 'cluster-api.cattle.io/capi-cluster-owner';
 const OWNER_NS_LABEL = 'cluster-api.cattle.io/capi-cluster-owner-ns';
 const REFRESH_MS = 15000;
+// C56: a Rancher cluster whose Release API answered 404 (or could not be asked) is asked again after this long
+const ABSENT_RECHECK_MS = 300000;
 
 function httpStatus(e) {
   return e?._status || e?.status || e?.response?.status || 0;
@@ -26,6 +29,9 @@ function httpStatus(e) {
  * control plane is an RKE2ControlPlane. A cluster is listed here from the moment its objects exist,
  * which is before Rancher shows it under Clusters (that needs the import by Rancher Turtles and
  * membership of the imported cluster). Read only.
+ *
+ * C56 (J-MIGRATE-05): also the clusters Rancher did not create and that were brought in with "Import Existing", when
+ * the Elemental Lifecycle Manager's Release API answers in them through Rancher's cluster proxy (lib/imported.ts).
  */
 export default {
   name: 'Elemental3ClusterList',
@@ -47,6 +53,9 @@ export default {
       rows:         [],
       // Release the Lifecycle Manager reports as applied, per "namespace/name"; read from each workload cluster
       applied:      {},
+      // C56: per Rancher cluster id, what its Release API answered ({ answer, release, at })
+      probes:       {},
+      imported:     [],
       scope:        '',
       error:        '',
       timer:        null,
@@ -62,6 +71,11 @@ export default {
   },
 
   computed: {
+    /** Clusters made through Cluster API first, then the imported ones (C56) */
+    allRows() {
+      return [...this.rows, ...this.imported];
+    },
+
     createRoute() {
       return {
         name:   'c-cluster-product-resource-create',
@@ -165,6 +179,57 @@ export default {
         };
       }).sort((a, b) => a.key.localeCompare(b.key));
       this.loadApplied();
+      this.loadImported();
+    },
+
+    /**
+     * C56: Rancher clusters without Cluster API objects (imported with "Import Existing") are asked for the Lifecycle
+     * Manager's Release collection through Rancher's proxy; those that answer are listed as imported Elemental 3
+     * clusters. GET only. A cluster that answered 404 is asked again only every five minutes.
+     */
+    async loadImported() {
+      const now = Date.now();
+      const due = (this.mgmtClusters || []).filter((m) => importCandidate(m) && (m.status?.conditions || []).some((x) => x.type === 'Ready' && x.status === 'True'))
+        .filter((m) => this.probes[m.id]?.answer === 'elemental3' || now - (this.probes[m.id]?.at || 0) > ABSENT_RECHECK_MS);
+      const probes = { ...this.probes };
+
+      await Promise.allSettled(due.map(async(m) => {
+        try {
+          const list = await this.$store.dispatch('management/request', requestOptions('get', `/k8s/clusters/${ m.id }/apis/${ RELEASE_API.group }/${ RELEASE_API.version }/${ RELEASE_API.resource }`));
+
+          probes[m.id] = {
+            answer: releaseApiAnswer(200, list), release: (list?.items || [])[0] || null, at: now
+          };
+        } catch (e) {
+          // A cluster that answered before and does not now (a restart during an upgrade) stays listed
+          const before = this.probes[m.id];
+
+          probes[m.id] = before?.answer === 'elemental3' && httpStatus(e) !== 404 ? before : {
+            answer: releaseApiAnswer(httpStatus(e)), release: null, at: now
+          };
+        }
+      }));
+      this.probes = probes;
+      this.imported = importedRows(this.mgmtClusters, probes).map((r) => ({
+        key:          r.key,
+        name:         r.name,
+        namespace:    this.t('elemental3.imported.listNamespace'),
+        state:        r.state,
+        imported:     true,
+        controlPlane: '',
+        workers:      '',
+        version:      r.version,
+        release:      r.release,
+        rancher:      r.id,
+        rancherReady: r.state === 'ready',
+        created:      '',
+        route:        {
+          name:   DETAIL_ROUTE,
+          params: {
+            cluster: BLANK_CLUSTER, namespace: IMPORTED_NS, id: r.id
+          }
+        },
+      }));
     },
 
     /** The applied release of every cluster that is reachable through Rancher; the next refresh shows it. */
@@ -189,7 +254,7 @@ export default {
 
     stateColor(state) {
       return {
-        ready: 'bg-success', provisioning: 'bg-info', error: 'bg-error', deleting: 'bg-warning'
+        ready: 'bg-success', provisioning: 'bg-info', error: 'bg-error', deleting: 'bg-warning', unreachable: 'bg-warning'
       }[state] || 'bg-darker';
     },
   },
@@ -247,7 +312,7 @@ export default {
       </thead>
       <tbody>
         <tr
-          v-for="r in rows"
+          v-for="r in allRows"
           :key="r.key"
           :data-testid="`elemental3-list-row-${ r.name }`"
         >
@@ -273,7 +338,7 @@ export default {
           <td>{{ r.rancher || t('elemental3.list.notVisible') }}</td>
           <td>{{ r.created }}</td>
         </tr>
-        <tr v-if="!rows.length">
+        <tr v-if="!allRows.length">
           <td
             colspan="9"
             data-testid="elemental3-list-empty"

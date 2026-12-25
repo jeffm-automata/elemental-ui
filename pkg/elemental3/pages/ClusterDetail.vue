@@ -45,6 +45,9 @@ import {
   parseSnapshotRecord, restoreBlock, restoreHidden, restoreRequest, restoreViews, rolloutRunning, rowBlock, runningRestore, secondsBetween, serversNotReady,
   snapshotRecordStale, snapshotRecordValue
 } from '../lib/restore';
+import {
+  IMPORTED_NS, importedPageState, importedState, installedCandidates, sectionsFor
+} from '../lib/imported';
 import { LIST_ROUTE, BLANK_CLUSTER } from '../product';
 
 const MGMT_API = '/k8s/clusters/local';
@@ -253,8 +256,45 @@ export default {
       return { name: LIST_ROUTE, params: { cluster: BLANK_CLUSTER } };
     },
 
+    /**
+     * C56 (J-MIGRATE-05): a cluster Rancher did not create, brought in with "Import Existing", that carries the
+     * Lifecycle Manager's Release API. It has no Cluster API objects: the page shows its release, the valid targets
+     * and the upgrade (through Rancher's cluster proxy, as for every cluster) and its charts, and says that the rest
+     * needs a cluster created by Rancher (lib/imported.ts).
+     */
+    imported() {
+      return this.namespace === IMPORTED_NS;
+    },
+
+    /** Which parts of the page this cluster has (lib/imported.ts, sectionsFor) */
+    sections() {
+      return sectionsFor(this.imported);
+    },
+
+    /** The page of an imported cluster: what can be shown (lib/imported.ts, importedPageState); '' for other clusters */
+    importedPage() {
+      return this.imported ? importedPageState({
+        rancherCluster: this.rancherCluster, rancherReady: this.rancherReady, releaseApi: this.releaseApi, releaseDenied: this.releaseDenied, release: this.release
+      }) : '';
+    },
+
+    /** Name shown in the header: Rancher's display name for an imported cluster */
+    displayName() {
+      return this.imported ? `${ this.rancherCluster?.spec?.displayName || this.name }` : this.name;
+    },
+
+    /** Without a Release: catalog releases of the Kubernetes version the nodes run, as a hint (lib/imported.ts) */
+    importedCandidates() {
+      return this.importedPage === 'noRelease' ? installedCandidates(this.knownReleases, (this.nodeList || []).map((n) => n.kubelet)) : [];
+    },
+
     /** Rancher's object for the imported cluster. Rancher Turtles creates it; only its members see it. */
     rancherCluster() {
+      // C56: an imported cluster is named by Rancher's id (there are no Cluster API objects)
+      if (this.imported) {
+        return (this.mgmtClusters || []).find((c) => c.id === this.name) || null;
+      }
+
       return (this.mgmtClusters || []).find((c) => {
         const l = c.metadata?.labels || {};
 
@@ -294,7 +334,7 @@ export default {
     },
 
     state() {
-      const s = clusterState(this.objects);
+      const s = this.imported ? importedState(this.rancherCluster) : clusterState(this.objects);
 
       // A restore stops and starts every server: neither provisioning nor an error
       if (this.activeRestore && s !== 'deleting') {
@@ -1215,6 +1255,11 @@ export default {
 
     /** Reads everything again. Each read that is refused is remembered and named on the page. */
     async load() {
+      if (this.imported) {
+        await this.loadImported();
+
+        return;
+      }
       const ns = this.namespace;
       const selector = `?labelSelector=${ encodeURIComponent(`${ CLUSTER_NAME_LABEL }=${ this.name }`) }`;
 
@@ -1285,6 +1330,25 @@ export default {
       await this.loadRestores();
       this.lastRefresh = new Date().toISOString();
 
+      if (this.rancherReady) {
+        await this.loadWorkload();
+      }
+    },
+
+    /**
+     * C56: an imported cluster. Rancher's object is read again (it can appear or become ready after the page was
+     * opened), then the workload cluster through Rancher's proxy. Nothing on the management cluster is read or written.
+     */
+    async loadImported() {
+      // Rancher's store keeps its clusters current; asked again only while this one is not among them
+      if (!this.rancherCluster) {
+        try {
+          this.mgmtClusters = await this.$store.dispatch('management/findAll', { type: MANAGEMENT.CLUSTER, opt: { force: true } });
+        } catch (e) {}
+      }
+      this.notFound = !this.rancherCluster;
+      this.loadError = '';
+      this.lastRefresh = new Date().toISOString();
       if (this.rancherReady) {
         await this.loadWorkload();
       }
@@ -1466,8 +1530,9 @@ export default {
           this.releaseError = errorText(e);
         }
       }
-      // Snapshots change rarely: read once a minute, and with every refresh while a job of this page runs
-      if (Date.now() - this.snapshotsRead > 60000 || this.snapshotJob?.state === 'running' || Object.values(this.snapshotDeleteStates).includes('running')) {
+      // Snapshots change rarely: read once a minute, and with every refresh while a job of this page runs.
+      // Not for an imported cluster (C56): snapshots and restore need its Cluster API objects
+      if (!this.imported && (Date.now() - this.snapshotsRead > 60000 || this.snapshotJob?.state === 'running' || Object.values(this.snapshotDeleteStates).includes('running'))) {
         await this.loadSnapshots();
       }
       // So do the charts: once a minute, and with every refresh while their values are being applied
@@ -2441,6 +2506,10 @@ export default {
 
     /** Reads the disk images of the cluster's Harvester once per applied release (for nodeImage) */
     async loadNodeImages(again = false) {
+      // An imported cluster has no machine templates to give a node image (C56)
+      if (this.imported) {
+        return;
+      }
       // For an upgrade by replacement the images are read on request, whatever release is applied
       const key = again ? `again:${ Date.now() }` : (this.appliedRef ? `${ this.appliedRef.registry }:${ this.appliedRef.version }` : '');
       const id = this.harvesterId();
@@ -2688,6 +2757,13 @@ export default {
       this.busy = '';
     },
 
+    /** The label of a check the Lifecycle Manager made; its own name when this extension has no text for it (L50 finding 7) */
+    checkLabel(name) {
+      const text = this.t(`elemental3.clusterPreflight.check.${ name }`, {}, true);
+
+      return typeof text === 'string' && !text.startsWith('%') ? text : `${ name }:`;
+    },
+
     stateColor(state) {
       return {
         done: 'bg-success', ready: 'bg-success', applied: 'bg-success', succeeded: 'bg-success', ok: 'bg-success', active: 'bg-info', running: 'bg-info', requested: 'bg-info', provisioning: 'bg-info', upgrading: 'bg-info', configuring: 'bg-info', restoring: 'bg-warning', unreachable: 'bg-error', inProgress: 'bg-info', pending: 'bg-info', error: 'bg-error', failed: 'bg-error', deleting: 'bg-warning'
@@ -2733,22 +2809,28 @@ export default {
           >
             {{ t('elemental3.nav') }}
           </router-link>
-          / {{ namespace }}
+          / {{ imported ? t('elemental3.imported.where') : namespace }}
         </div>
         <h1 class="mb-5">
-          {{ name }}
+          {{ displayName }}
           <span
-            v-if="cluster"
+            v-if="cluster || (imported && rancherCluster)"
             class="badge-state"
             :class="stateColor(state)"
             data-testid="elemental3-detail-state"
           >{{ t(`elemental3.state.${ state }`) }}</span>
         </h1>
         <div
-          v-if="cluster"
+          v-if="cluster || (imported && rancherCluster)"
           class="text-muted"
         >
-          {{ t('elemental3.detail.endpoint') }}: <span data-testid="elemental3-detail-endpoint">{{ endpoint || t('elemental3.detail.endpointPending') }}</span>
+          <template v-if="!imported">
+            {{ t('elemental3.detail.endpoint') }}: <span data-testid="elemental3-detail-endpoint">{{ endpoint || t('elemental3.detail.endpointPending') }}</span>
+          </template>
+          <span
+            v-else
+            data-testid="elemental3-detail-imported"
+          >{{ t('elemental3.imported.badge') }}</span>
           <template v-if="currentRelease && !releaseUnreadable">
             &nbsp;·&nbsp; {{ t('elemental3.release.title') }}: <span data-testid="elemental3-detail-release">{{ currentRelease.version }}</span>
           </template>
@@ -2770,7 +2852,7 @@ export default {
         </div>
       </div>
       <div
-        v-if="cluster"
+        v-if="cluster || (imported && rancherCluster)"
         class="e3-actions"
       >
         <router-link
@@ -2807,6 +2889,7 @@ export default {
           </router-link>
         </template>
         <button
+          v-if="sections.rotate"
           type="button"
           class="btn role-secondary"
           :disabled="!!rotateBlock() || !!busy || confirmRotate"
@@ -2817,7 +2900,7 @@ export default {
           {{ t('elemental3.certificates.rotate') }}
         </button>
         <button
-          v-if="!confirmDelete"
+          v-if="sections.delete && !confirmDelete"
           type="button"
           class="btn role-secondary"
           :disabled="!can.deleteCluster || !!cluster.metadata.deletionTimestamp"
@@ -2827,7 +2910,7 @@ export default {
         >
           {{ t('elemental3.detail.delete') }}
         </button>
-        <template v-else>
+        <template v-else-if="sections.delete">
           <span class="text-error">{{ t('elemental3.detail.deleteConfirm', { name }) }}</span>
           <button
             type="button"
@@ -2853,7 +2936,7 @@ export default {
       v-if="notFound"
       color="warning"
       data-testid="elemental3-detail-not-found"
-      :label="t('elemental3.detail.notFound', { name, namespace })"
+      :label="imported ? t('elemental3.imported.notFound', { name }) : t('elemental3.detail.notFound', { name, namespace })"
     />
     <Banner
       v-if="loadError"
@@ -2873,218 +2956,240 @@ export default {
       :label="identityNote"
     />
 
-    <template v-if="cluster">
-      <div
-        v-if="credential && ['expiring', 'expired'].includes(credential.state)"
-        class="mb-10"
-        data-testid="elemental3-credential"
-        :data-state="credential.state"
-      >
-        <Banner
-          :color="credential.state === 'expired' ? 'error' : 'warning'"
-          :label="t(`elemental3.credential.${ credential.state }`, { time: short(credential.expiresAt), days: credential.daysLeft, token: credential.tokenName }, true)"
-        />
-        <button
-          type="button"
-          class="btn btn-sm role-secondary"
-          :disabled="!!busy"
-          data-testid="elemental3-credential-renew"
-          @click="renewCredential"
+    <template v-if="cluster || (imported && rancherCluster)">
+      <!-- C56: an imported cluster has no Cluster API objects; what needs them is left out, and the page says so -->
+      <Banner
+        v-if="imported"
+        color="info"
+        data-testid="elemental3-imported-note"
+        :data-state="importedPage"
+        :label="t('elemental3.imported.note')"
+      />
+      <Banner
+        v-if="importedPage === 'notReady'"
+        color="info"
+        data-testid="elemental3-imported-not-ready"
+        :label="t('elemental3.imported.notReady')"
+      />
+      <Banner
+        v-if="importedPage === 'notElemental3'"
+        color="warning"
+        data-testid="elemental3-imported-not-elemental3"
+        :label="t('elemental3.imported.notElemental3')"
+      />
+      <template v-if="!imported">
+        <div
+          v-if="credential && ['expiring', 'expired'].includes(credential.state)"
+          class="mb-10"
+          data-testid="elemental3-credential"
+          :data-state="credential.state"
         >
-          {{ t('elemental3.credential.renew') }}
-        </button>
-      </div>
-      <div
-        v-else-if="credential"
-        class="text-muted e3-small mb-10"
-        data-testid="elemental3-credential"
-        :data-state="credential.state"
-      >
-        {{ t(`elemental3.credential.${ credential.state }${ credential.state === 'unknown' ? `.${ credential.unknownBecause }` : '' }`, { time: short(credential.expiresAt), days: credential.daysLeft, token: credential.tokenName }, true) }}
-        <a
-          href="#"
-          data-testid="elemental3-credential-renew"
-          @click.prevent="renewCredential"
-        >{{ t('elemental3.credential.renew') }}</a>
-      </div>
-      <Banner
-        v-if="credentialNote"
-        color="warning"
-        data-testid="elemental3-credential-note"
-        :label="credentialNote"
-      />
-      <Banner
-        v-if="cluster.metadata.deletionTimestamp"
-        color="warning"
-        data-testid="elemental3-detail-deleting"
-        :label="t('elemental3.detail.deleting')"
-      />
-      <Banner
-        v-if="activeRestore"
-        color="warning"
-        data-testid="elemental3-detail-restoring"
-        :label="t(activeRestore.rebuilding ? 'elemental3.restore.pageBannerRebuild' : 'elemental3.restore.pageBanner', { snapshot: activeRestore.snapshot, phase: activeRestore.phase || t('elemental3.restore.phase.requested') })"
-      />
-      <Banner
-        v-else-if="controlPlaneLost && !rancherReady"
-        color="error"
-        data-testid="elemental3-detail-control-plane-lost"
-        :label="t('elemental3.restore.lost.pageBanner', { healthy: controlPlaneHealth.healthy, total: controlPlaneHealth.total })"
-      />
-      <Banner
-        v-for="(p, i) in problemList"
-        :key="`problem-${ i }`"
-        :color="p.blocking ? 'error' : 'warning'"
-        data-testid="elemental3-detail-problem"
-        :data-blocking="`${ p.blocking }`"
-      >
-        <span><b>{{ p.kind }} {{ p.name }}</b> · {{ p.type }}<template v-if="p.reason"> ({{ p.reason }})</template>: {{ p.message }}<template v-if="p.stalledMinutes"> — {{ t('elemental3.detail.stalled', { minutes: p.stalledMinutes }) }}</template><template v-if="!p.blocking"> — {{ t('elemental3.detail.notBlocking') }}</template></span>
-      </Banner>
-      <Banner
-        v-if="deniedList.length"
-        color="warning"
-        data-testid="elemental3-detail-denied"
-      >
-        <div>
-          <p>{{ t('elemental3.rights.title') }}</p>
-          <ul class="mb-0">
-            <li
-              v-for="(d, i) in deniedList"
-              :key="i"
-            >
-              {{ d }}
-            </li>
-          </ul>
+          <Banner
+            :color="credential.state === 'expired' ? 'error' : 'warning'"
+            :label="t(`elemental3.credential.${ credential.state }`, { time: short(credential.expiresAt), days: credential.daysLeft, token: credential.tokenName }, true)"
+          />
+          <button
+            type="button"
+            class="btn btn-sm role-secondary"
+            :disabled="!!busy"
+            data-testid="elemental3-credential-renew"
+            @click="renewCredential"
+          >
+            {{ t('elemental3.credential.renew') }}
+          </button>
         </div>
-      </Banner>
-
-      <!-- Certificates: the request, and how far the replacement of the machines is -->
-      <section
-        v-if="confirmRotate"
-        class="e3-panel"
-        data-testid="elemental3-rotate-form"
-      >
-        <h3>{{ t('elemental3.certificates.rotate') }}</h3>
-        <p>{{ t('elemental3.certificates.note') }}</p>
+        <div
+          v-else-if="credential"
+          class="text-muted e3-small mb-10"
+          data-testid="elemental3-credential"
+          :data-state="credential.state"
+        >
+          {{ t(`elemental3.credential.${ credential.state }${ credential.state === 'unknown' ? `.${ credential.unknownBecause }` : '' }`, { time: short(credential.expiresAt), days: credential.daysLeft, token: credential.tokenName }, true) }}
+          <a
+            href="#"
+            data-testid="elemental3-credential-renew"
+            @click.prevent="renewCredential"
+          >{{ t('elemental3.credential.renew') }}</a>
+        </div>
         <Banner
-          v-if="snapshotsOnNodes && rotateScope !== 'workers'"
+          v-if="credentialNote"
           color="warning"
-          data-testid="elemental3-rotate-snapshots-warning"
-          :label="t('elemental3.snapshots.lostWithMachines', { count: snapshotsOnNodes })"
+          data-testid="elemental3-credential-note"
+          :label="credentialNote"
         />
-        <p
-          v-if="certificateAge"
-          data-testid="elemental3-rotate-age"
+        <Banner
+          v-if="cluster.metadata.deletionTimestamp"
+          color="warning"
+          data-testid="elemental3-detail-deleting"
+          :label="t('elemental3.detail.deleting')"
+        />
+        <Banner
+          v-if="activeRestore"
+          color="warning"
+          data-testid="elemental3-detail-restoring"
+          :label="t(activeRestore.rebuilding ? 'elemental3.restore.pageBannerRebuild' : 'elemental3.restore.pageBanner', { snapshot: activeRestore.snapshot, phase: activeRestore.phase || t('elemental3.restore.phase.requested') })"
+        />
+        <Banner
+          v-else-if="controlPlaneLost && !rancherReady"
+          color="error"
+          data-testid="elemental3-detail-control-plane-lost"
+          :label="t('elemental3.restore.lost.pageBanner', { healthy: controlPlaneHealth.healthy, total: controlPlaneHealth.total })"
+        />
+        <Banner
+          v-for="(p, i) in problemList"
+          :key="`problem-${ i }`"
+          :color="p.blocking ? 'error' : 'warning'"
+          data-testid="elemental3-detail-problem"
+          :data-blocking="`${ p.blocking }`"
         >
-          {{ t('elemental3.certificates.age', certificateAge) }}
-        </p>
-        <label>{{ t('elemental3.certificates.scope') }}
-          <select
-            v-model="rotateScope"
-            data-testid="elemental3-rotate-scope"
-          >
-            <option value="all">{{ t('elemental3.certificates.scopes.all') }}</option>
-            <option value="controlPlane">{{ t('elemental3.certificates.scopes.controlPlane') }}</option>
-            <option value="workers">{{ t('elemental3.certificates.scopes.workers') }}</option>
-          </select>
-        </label>
-        <button
-          type="button"
-          class="btn bg-error ml-10"
-          :disabled="!!busy || !!rotateBlock()"
-          data-testid="elemental3-rotate-apply"
-          @click="rotateCertificates"
+          <span><b>{{ p.kind }} {{ p.name }}</b> · {{ p.type }}<template v-if="p.reason"> ({{ p.reason }})</template>: {{ p.message }}<template v-if="p.stalledMinutes"> — {{ t('elemental3.detail.stalled', { minutes: p.stalledMinutes }) }}</template><template v-if="!p.blocking"> — {{ t('elemental3.detail.notBlocking') }}</template></span>
+        </Banner>
+        <Banner
+          v-if="deniedList.length"
+          color="warning"
+          data-testid="elemental3-detail-denied"
         >
-          {{ t('elemental3.certificates.apply') }}
-        </button>
-        <button
-          type="button"
-          class="btn role-secondary"
-          @click="confirmRotate = false"
-        >
-          {{ t('generic.cancel') }}
-        </button>
-      </section>
-      <Banner
-        v-for="r in rotationRows"
-        :key="`rotation-${ r.role }`"
-        :color="r.done ? 'success' : 'info'"
-        :data-testid="`elemental3-rotation-${ r.role }`"
-        :data-done="`${ r.done }`"
-        :label="t(r.done ? 'elemental3.certificates.done' : 'elemental3.certificates.progress', { part: t(`elemental3.pools.roles.${ r.role }`), requested: short(r.requested), replaced: r.replaced, wanted: r.wanted, old: r.old })"
-      />
+          <div>
+            <p>{{ t('elemental3.rights.title') }}</p>
+            <ul class="mb-0">
+              <li
+                v-for="(d, i) in deniedList"
+                :key="i"
+              >
+                {{ d }}
+              </li>
+            </ul>
+          </div>
+        </Banner>
 
-      <!-- Progress: what is happening, from object status only -->
-      <section
-        class="e3-panel"
-        data-testid="elemental3-progress"
-      >
-        <h3>{{ t('elemental3.progress.title') }}</h3>
-        <p
-          v-if="waitingFor"
-          class="e3-waiting"
-          data-testid="elemental3-progress-waiting"
+        <!-- Certificates: the request, and how far the replacement of the machines is -->
+        <section
+          v-if="confirmRotate"
+          class="e3-panel"
+          data-testid="elemental3-rotate-form"
         >
-          <i
-            v-if="controlPlaneLost && !rancherReady"
-            class="icon icon-error text-error"
+          <h3>{{ t('elemental3.certificates.rotate') }}</h3>
+          <p>{{ t('elemental3.certificates.note') }}</p>
+          <Banner
+            v-if="snapshotsOnNodes && rotateScope !== 'workers'"
+            color="warning"
+            data-testid="elemental3-rotate-snapshots-warning"
+            :label="t('elemental3.snapshots.lostWithMachines', { count: snapshotsOnNodes })"
           />
-          <i
-            v-else-if="waitingFor.state !== 'error'"
-            class="icon icon-spinner icon-spin"
-          />
-          <i
-            v-else
-            class="icon icon-error text-error"
-          />
-          <template v-if="activeRestore">
-            <b data-testid="elemental3-progress-during-restore">{{ t(activeRestore.rebuilding ? 'elemental3.progress.duringRebuild' : 'elemental3.progress.duringRestore') }}</b>
-          </template>
-          <template v-else-if="controlPlaneLost && !rancherReady">
-            <b data-testid="elemental3-progress-lost">{{ t('elemental3.progress.controlPlaneLost') }}</b>
-          </template>
-          <template v-else-if="upgradeRunning && waitingFor.key === 'rancher'">
-            <b>{{ t('elemental3.progress.duringUpgrade') }}</b>
-          </template>
-          <template v-else-if="waitingFor.key === 'rancher' && waitingFor.code === 'rancherLost'">
-            <b data-testid="elemental3-progress-rancher-away">{{ t('elemental3.progress.rancherAway') }}</b>
-          </template>
-          <template v-else>
-            <b>{{ t(`elemental3.progress.waitingFor.${ waitingFor.key }`) }}</b>
-            <span v-if="waitingFor.message"> — {{ waitingFor.message }}</span>
-          </template>
-        </p>
-        <p
-          v-else
-          class="e3-waiting"
-          data-testid="elemental3-progress-done"
-        >
-          <i class="icon icon-checkmark text-success" /> <b>{{ t('elemental3.progress.provisioned') }}</b>
-        </p>
-        <ol class="e3-phases">
-          <li
-            v-for="p in phases"
-            :key="p.key"
-            :class="`e3-phase-${ p.state }`"
-            :data-testid="`elemental3-phase-${ p.key }`"
-            :data-state="p.state"
+          <p
+            v-if="certificateAge"
+            data-testid="elemental3-rotate-age"
           >
-            <span
-              class="badge-state"
-              :class="stateColor(p.state)"
-            >{{ t(`elemental3.progress.state.${ p.state }`) }}</span>
-            <span class="e3-phase-title">{{ t(`elemental3.progress.phase.${ p.key }`) }}</span>
-            <span class="text-muted">{{ t(`elemental3.progress.detail.${ p.code }`, p.params, true) }}</span>
-            <span
-              v-if="p.message"
-              class="e3-phase-message"
-            >{{ p.message }}</span>
-          </li>
-        </ol>
-        <p class="text-muted mb-0">
-          {{ t('elemental3.progress.note') }}
-        </p>
-      </section>
+            {{ t('elemental3.certificates.age', certificateAge) }}
+          </p>
+          <label>{{ t('elemental3.certificates.scope') }}
+            <select
+              v-model="rotateScope"
+              data-testid="elemental3-rotate-scope"
+            >
+              <option value="all">{{ t('elemental3.certificates.scopes.all') }}</option>
+              <option value="controlPlane">{{ t('elemental3.certificates.scopes.controlPlane') }}</option>
+              <option value="workers">{{ t('elemental3.certificates.scopes.workers') }}</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="btn bg-error ml-10"
+            :disabled="!!busy || !!rotateBlock()"
+            data-testid="elemental3-rotate-apply"
+            @click="rotateCertificates"
+          >
+            {{ t('elemental3.certificates.apply') }}
+          </button>
+          <button
+            type="button"
+            class="btn role-secondary"
+            @click="confirmRotate = false"
+          >
+            {{ t('generic.cancel') }}
+          </button>
+        </section>
+        <Banner
+          v-for="r in rotationRows"
+          :key="`rotation-${ r.role }`"
+          :color="r.done ? 'success' : 'info'"
+          :data-testid="`elemental3-rotation-${ r.role }`"
+          :data-done="`${ r.done }`"
+          :label="t(r.done ? 'elemental3.certificates.done' : 'elemental3.certificates.progress', { part: t(`elemental3.pools.roles.${ r.role }`), requested: short(r.requested), replaced: r.replaced, wanted: r.wanted, old: r.old })"
+        />
+
+        <!-- Progress: what is happening, from object status only -->
+        <section
+          class="e3-panel"
+          data-testid="elemental3-progress"
+        >
+          <h3>{{ t('elemental3.progress.title') }}</h3>
+          <p
+            v-if="waitingFor"
+            class="e3-waiting"
+            data-testid="elemental3-progress-waiting"
+          >
+            <i
+              v-if="controlPlaneLost && !rancherReady"
+              class="icon icon-error text-error"
+            />
+            <i
+              v-else-if="waitingFor.state !== 'error'"
+              class="icon icon-spinner icon-spin"
+            />
+            <i
+              v-else
+              class="icon icon-error text-error"
+            />
+            <template v-if="activeRestore">
+              <b data-testid="elemental3-progress-during-restore">{{ t(activeRestore.rebuilding ? 'elemental3.progress.duringRebuild' : 'elemental3.progress.duringRestore') }}</b>
+            </template>
+            <template v-else-if="controlPlaneLost && !rancherReady">
+              <b data-testid="elemental3-progress-lost">{{ t('elemental3.progress.controlPlaneLost') }}</b>
+            </template>
+            <template v-else-if="upgradeRunning && waitingFor.key === 'rancher'">
+              <b>{{ t('elemental3.progress.duringUpgrade') }}</b>
+            </template>
+            <template v-else-if="waitingFor.key === 'rancher' && waitingFor.code === 'rancherLost'">
+              <b data-testid="elemental3-progress-rancher-away">{{ t('elemental3.progress.rancherAway') }}</b>
+            </template>
+            <template v-else>
+              <b>{{ t(`elemental3.progress.waitingFor.${ waitingFor.key }`) }}</b>
+              <span v-if="waitingFor.message"> — {{ waitingFor.message }}</span>
+            </template>
+          </p>
+          <p
+            v-else
+            class="e3-waiting"
+            data-testid="elemental3-progress-done"
+          >
+            <i class="icon icon-checkmark text-success" /> <b>{{ t('elemental3.progress.provisioned') }}</b>
+          </p>
+          <ol class="e3-phases">
+            <li
+              v-for="p in phases"
+              :key="p.key"
+              :class="`e3-phase-${ p.state }`"
+              :data-testid="`elemental3-phase-${ p.key }`"
+              :data-state="p.state"
+            >
+              <span
+                class="badge-state"
+                :class="stateColor(p.state)"
+              >{{ t(`elemental3.progress.state.${ p.state }`) }}</span>
+              <span class="e3-phase-title">{{ t(`elemental3.progress.phase.${ p.key }`) }}</span>
+              <span class="text-muted">{{ t(`elemental3.progress.detail.${ p.code }`, p.params, true) }}</span>
+              <span
+                v-if="p.message"
+                class="e3-phase-message"
+              >{{ p.message }}</span>
+            </li>
+          </ol>
+          <p class="text-muted mb-0">
+            {{ t('elemental3.progress.note') }}
+          </p>
+        </section>
+      </template>
 
       <!-- Elemental release: one version for OS, Kubernetes and applications -->
       <section
@@ -3128,6 +3233,16 @@ export default {
               {{ currentRelease.registry }}
               <template v-if="!release || !release.status || !release.status.version">
                 · {{ t('elemental3.release.fromCreate') }}
+              </template>
+            </div>
+            <div
+              v-if="importedPage === 'noRelease'"
+              class="text-muted e3-small"
+              data-testid="elemental3-imported-no-release"
+            >
+              {{ t('elemental3.imported.noRelease', {}, true) }}
+              <template v-if="importedCandidates.length">
+                {{ t('elemental3.imported.candidates', { versions: importedCandidates.join(', ') }, true) }}
               </template>
             </div>
           </div>
@@ -3314,7 +3429,7 @@ export default {
           :label="classImageNote"
         />
         <div
-          v-if="nodeImage.state !== 'none' || nodeImageDone"
+          v-if="sections.nodeImage && (nodeImage.state !== 'none' || nodeImageDone)"
           class="mb-10"
           data-testid="elemental3-node-image"
           :data-state="nodeImage.state"
@@ -3425,7 +3540,7 @@ export default {
               >
             </label>
             <p class="text-muted e3-small mb-0">
-              {{ t('elemental3.rollout.note') }}
+              {{ t('elemental3.rollout.note', {}, true) }}
             </p>
           </div>
           <Banner
@@ -3600,7 +3715,7 @@ export default {
               {{ failure.message }}
             </div>
             <p class="text-muted e3-small mt-5 mb-5">
-              {{ t('elemental3.failure.note') }}
+              {{ t('elemental3.failure.note', {}, true) }}
             </p>
             <button
               v-if="failure.gaveUp"
@@ -3690,7 +3805,7 @@ export default {
                   class="icon"
                   :class="checkIcon(c.state === 'Passed' ? true : (c.state === 'Failed' ? false : null))"
                 />
-                <b>{{ t(`elemental3.clusterPreflight.check.${ c.name }`, {}, true) }}</b>
+                <b>{{ checkLabel(c.name) }}</b>
                 {{ c.message }}
               </li>
             </ul>
@@ -3756,10 +3871,11 @@ export default {
 
       <Tabbed
         :side-tabs="false"
-        default-tab="pools"
+        :default-tab="sections.pools ? 'pools' : 'components'"
         :use-hash="false"
       >
         <Tab
+          v-if="sections.pools"
           name="pools"
           :label="t('elemental3.pools.title')"
           :weight="4"
@@ -4153,6 +4269,7 @@ export default {
         </Tab>
 
         <Tab
+          v-if="sections.snapshots"
           name="snapshots"
           :label="t('elemental3.snapshots.title')"
           :weight="3.5"
@@ -5052,6 +5169,7 @@ export default {
         </Tab>
 
         <Tab
+          v-if="sections.conditions"
           name="conditions"
           :label="t('elemental3.conditions.title')"
           :weight="3"
@@ -5087,6 +5205,7 @@ export default {
         </Tab>
 
         <Tab
+          v-if="sections.events"
           name="events"
           :label="t('elemental3.events.title')"
           :weight="2"
