@@ -14,7 +14,7 @@ import {
 } from '../lib/status';
 import {
   DEFAULT_ROLLOUT, RELEASE_API, appliedVersion, buildRelease, catchUp, clusterPreflight, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed, releaseProgress,
-  failedAttempts, fitRollout, giveUp, isMissingRight, refusalReason, retryPatch, rolloutOf, rolloutProblems, targetFor, upgradeFailure,
+  failedAttempts, trialFallbacks, fitRollout, giveUp, isMissingRight, refusalReason, retryPatch, rolloutOf, rolloutProblems, targetFor, upgradeFailure,
   pickedText, runningByPool, upgradePhases, upgradeReadiness, upgradeState, SUC_CHART_SETTING, SUC_NAME, SUC_NAMESPACE
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
@@ -1060,6 +1060,16 @@ export default {
     /** Title and explanation of the readiness box: the reason for waiting is not always Rancher's set-up */
     readinessText() {
       return this.readiness && this.readiness.state === 'waiting' && this.readiness.because === 'catchUp' ? 'catchUp' : (this.readiness ? this.readiness.state : '');
+    },
+
+    /** C58: nodes that fell back from the trial boot of their new operating system (Release status.trialFallbacks) */
+    lcmTrialFallbacks() {
+      return trialFallbacks(this.release);
+    },
+
+    /** C58: the Chart values tab while Rancher does not reach the cluster: imported once (or imported), or never */
+    componentsAwayKey() {
+      return this.imported || this.rancherCluster ? 'elemental3.components.notReachable' : 'elemental3.components.notImported';
     },
 
     /** Attempts of upgrade jobs that ended without success and were tried again (Release status.failedAttempts) */
@@ -3661,6 +3671,33 @@ export default {
             </span>
           </div>
           <div
+            v-if="lcmTrialFallbacks.length"
+            class="mb-10"
+            data-testid="elemental3-trial-fallbacks"
+            :data-count="lcmTrialFallbacks.length"
+          >
+            <Banner color="error">
+              <div>
+                <b>{{ t('elemental3.trialFallback.title', { count: lcmTrialFallbacks.length }, true) }}</b>
+                <ul class="e3-checks">
+                  <li
+                    v-for="f in lcmTrialFallbacks"
+                    :key="`${ f.plan }/${ f.node }`"
+                    :data-testid="`elemental3-trial-fallback-${ f.node }`"
+                    :data-phase="f.phase"
+                  >
+                    {{ t('elemental3.trialFallback.node', { node: f.node, phase: f.phase || '?', time: short(f.at) }, true) }}
+                    <span
+                      v-if="f.message"
+                      class="text-muted e3-small"
+                    >{{ f.message }}</span>
+                  </li>
+                </ul>
+                <span class="e3-small">{{ t('elemental3.trialFallback.next', {}, true) }}</span>
+              </div>
+            </Banner>
+          </div>
+          <div
             v-if="lcmFailedAttempts.length"
             class="mb-10"
             data-testid="elemental3-failed-attempts"
@@ -4972,7 +5009,8 @@ export default {
           <Banner
             v-if="!rancherReady"
             color="info"
-            :label="t('elemental3.components.notImported')"
+            data-testid="elemental3-components-away"
+            :label="t(componentsAwayKey)"
           />
           <Banner
             v-else-if="helmChartsError"

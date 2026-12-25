@@ -491,3 +491,18 @@ Unit-tested; **not built and not run against a management cluster** (task C54 ra
   "Installed release") and refuses an older release or another line.
 - **Two text defects (L50):** the check "Installed release" of the Lifecycle Manager had no text and showed its raw
   key (an unknown check now shows its own name); the rollout note and the failure note showed `&quot;` (escaped twice).
+
+## Trial boot fallbacks, and the list without refused requests (0.7.22)
+
+- **A node that fell back from its trial boot** (Lifecycle Manager 0.3.1-e3p.23, `status.trialFallbacks`): the Release
+  section shows a red banner "One node fell back from the trial boot of the new operating system: the upgrade stops
+  here" with each node, its phase and what the node reported (the OS image tried, the snapshot it is back on, the boot
+  assessment's cause). The node runs its previous operating system; the page says how to go on (a later release).
+- **List page** (L51 E2): the Cluster API clusters are read through Rancher's own API (`/v1/cluster.x-k8s.io.cluster`),
+  which returns those of every namespace the user may list them in, in one request. Before, a user without the right
+  in all namespaces asked each visible namespace and got one refused (403) request per namespace without it (about 9
+  per load for the tenant once an imported cluster added its project namespaces). The other kinds are read in the
+  namespaces of the clusters found. If Rancher does not answer, the list goes namespace by namespace as before.
+- **Texts** (L51 E1, E3): the list description shows "Import Existing" with real quotes (a jest test now scans every
+  page and component for texts with quotes that are not taken raw); the Chart values tab of a cluster Rancher has
+  imported but does not reach now says so, instead of "They appear when Rancher has imported the cluster".

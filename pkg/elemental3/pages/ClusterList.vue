@@ -5,6 +5,7 @@ import { MANAGEMENT, NAMESPACE } from '@shell/config/types';
 import {
   API, READ_API, CLUSTER_NAME_LABEL, RELEASE_ANNOTATION, collectionPath, rightText
 } from '../lib/objects';
+import { steveCollectionPath, steveItems } from '../lib/steve';
 import { clusterState, poolRows } from '../lib/status';
 import { RELEASE_API, appliedVersion, parseManifestRef, runningKubernetes } from '../lib/release';
 import { requestOptions } from '../lib/request';
@@ -104,27 +105,54 @@ export default {
       return results.flatMap((r) => (r.status === 'fulfilled' ? r.value?.items || [] : []));
     },
 
+    /**
+     * C58: the objects of a Cluster API kind through Rancher's own API (Steve) on the management cluster. It lists every
+     * namespace the user may list the kind in, in one request, and leaves the others out without a refusal.
+     * null when Rancher does not answer for the kind: the caller lists as before.
+     */
+    async listSteve(api) {
+      try {
+        const answer = await this.$store.dispatch('management/request', requestOptions('get', steveCollectionPath(api)));
+
+        return steveItems(answer);
+      } catch (e) {
+        return null;
+      }
+    },
+
     async load() {
       let namespaces = null;
       let clusters;
 
-      try {
-        clusters = await this.listAll(API.cluster, null);
+      // C58 (L51 E2): Rancher's own API lists the clusters in every namespace the user may list them in, in one
+      // request and without a refusal for the others. Asking each visible namespace sent one refused request for
+      // every namespace without that right (Rancher's project namespaces of an imported cluster, fleet-default).
+      const steve = await this.listSteve(API.cluster);
+
+      if (steve) {
+        // The other kinds are read in the namespaces of these clusters only: none of them is shown without its cluster.
+        clusters = steve;
+        namespaces = [];
         this.scope = '';
-      } catch (e) {
-        if (httpStatus(e) !== 403) {
-          this.error = errorText(e);
-
-          return;
-        }
-        let all = [];
-
+      } else {
         try {
-          all = await this.$store.dispatch('management/findAll', { type: NAMESPACE });
-        } catch (e2) {}
-        namespaces = (all || []).map((n) => n.metadata?.name).filter((n) => !!n);
-        clusters = await this.listAll(API.cluster, namespaces);
-        this.scope = this.t('elemental3.list.scope', { right: rightText(API.cluster, 'list'), count: namespaces.length });
+          clusters = await this.listAll(API.cluster, null);
+          this.scope = '';
+        } catch (e) {
+          if (httpStatus(e) !== 403) {
+            this.error = errorText(e);
+
+            return;
+          }
+          let all = [];
+
+          try {
+            all = await this.$store.dispatch('management/findAll', { type: NAMESPACE });
+          } catch (e2) {}
+          namespaces = (all || []).map((n) => n.metadata?.name).filter((n) => !!n);
+          clusters = await this.listAll(API.cluster, namespaces);
+          this.scope = this.t('elemental3.list.scope', { right: rightText(API.cluster, 'list'), count: namespaces.length });
+        }
       }
       this.error = '';
       clusters = clusters.filter((c) => c.spec?.controlPlaneRef?.kind === API.controlPlane.kind);
@@ -274,7 +302,7 @@ export default {
           {{ t('elemental3.nav') }}
         </h1>
         <p class="text-muted">
-          {{ t('elemental3.list.description') }}
+          {{ t('elemental3.list.description', {}, true) }}
         </p>
       </div>
       <router-link

@@ -494,6 +494,7 @@ elemental3:
     loading: 'Reading the charts…'
     none: 'No chart of the release is managed by the Lifecycle Manager on this cluster yet. That is so until the cluster has been upgraded once.'
     notImported: 'Charts are read from the cluster itself, through Rancher. They appear when Rancher has imported the cluster.'
+    notReachable: 'Charts are read from the cluster itself, through Rancher, and Rancher does not reach its API now. They appear again when it does (for example once a node that the upgrade restarts is back).'
     note: 'The charts of the Elemental release that are installed on this cluster and upgraded by the Lifecycle Manager (HelmChart objects in kube-system). Your values are part of the Release object of the cluster (spec.componentConfiguration) and stay with it through upgrades. Needs a Lifecycle Manager that takes other values without a new release version (0.3.1-e3p.7 or later of the carried build, release 1.37.2-30.1-e3p.10).'
   machines:
     title: Machines
@@ -739,6 +740,10 @@ elemental3:
   catchUp:
     running: 'Release {version} is applied. {count, plural, =0 {A machine that joined later} =1 {One machine that joined later ({nodes})} other {# machines that joined later ({nodes})}} {count, plural, =1 {is} =0 {is} other {are}} being brought to it. This is not a new upgrade.'
     failed: 'Release {version} is applied. {count, plural, =0 {A machine that joined later} =1 {One machine that joined later ({nodes})} other {# machines that joined later ({nodes})}} could not be brought to it.'
+  trialFallback:
+    title: '{count, plural, =1 {One node} other {# nodes}} fell back from the trial boot of the new operating system: the upgrade stops here'
+    node: '{time}, node {node}, phase {phase}: the new snapshot did not become healthy, and the node booted the snapshot it ran before by itself.'
+    next: 'The node runs its previous operating system and the cluster keeps serving; nodes not upgraded yet are left as they are. Find out why on the node ("elemental3ctl boot status", the journal of the trial boot), then set a later release. This version does not offer to try the same release on that node again.'
   failedAttempts:
     title: '{count, plural, =1 {One attempt of an upgrade job} other {# attempts of upgrade jobs}} ended without success'
     running: ' The job starts again by itself; this is not a failed upgrade. A node that restarts before its new system is installed boots the system it ran before.'

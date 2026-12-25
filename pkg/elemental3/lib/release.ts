@@ -972,6 +972,36 @@ export function failedAttempts(release: any): FailedAttempt[] {
   })).reverse();
 }
 
+export interface TrialFallback {
+  node: string;
+  /** The upgrade phase in which the node fell back ("OS") */
+  phase: string;
+  plan: string;
+  message: string;
+  at: string;
+}
+
+/**
+ * Nodes that fell back from the trial boot of their new operating system to the snapshot they ran before
+ * (Release status.trialFallbacks, Lifecycle Manager 0.3.1-e3p.23, C58). Such a node stops the upgrade; it runs its
+ * previous operating system. Empty for a Release that has none or whose status is not for its current spec.
+ */
+export function trialFallbacks(release: any): TrialFallback[] {
+  const list = release?.status?.trialFallbacks;
+
+  if (!Array.isArray(list) || !isObserved(release)) {
+    return [];
+  }
+
+  return list.filter((f: any) => !!f?.node).map((f: any) => ({
+    node:    `${ f.node }`,
+    phase:   `${ f.phase || '' }`,
+    plan:    `${ f.plan || '' }`,
+    message: `${ f.message || '' }`.replace(/^ELEMENTAL-TRIAL-FALLBACK:\s*/, ''),
+    at:      `${ f.at || '' }`,
+  }));
+}
+
 export interface ReleaseProgress {
   /** The Release carries a progress value for its current spec */
   present: boolean;
