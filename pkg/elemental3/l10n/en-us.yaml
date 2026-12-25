@@ -708,8 +708,10 @@ elemental3:
     imageNote: 'New machines of this cluster start from the node image the cluster was created with ({image}), not from release {release}; they are brought to {release} after they join. On a cluster made from a template the image cannot be changed for new machines only: the machine templates belong to Cluster API, which would answer an edited template by replacing the machines with ones from the old image. Changing the image means replacing every machine (the upgrade by replacement below, with the next release).'
   replaceUpgrade:
     choice: 'Replace every machine by a new one of the release, instead of upgrading the nodes in place'
-    plan: 'Every machine is replaced, the control plane first, one at a time: node image {fromImage} to {image}, Kubernetes {fromVersion} to {version}. The Release is written with the strategy Replace first, then the Cluster is changed once.'
-    progress: 'Replacing machines: {replaced} of {total} are machines of {version}.'
+    plan: 'Every machine is replaced: the control plane first, one machine at a time; Cluster API starts on the worker pools once the control plane runs Kubernetes {version}, one new machine per pool at a time. Node image {fromImage} to {image}, Kubernetes {fromVersion} to {version}. The Release is written with the strategy Replace first, then the Cluster is changed once.'
+    planTogether: 'Every machine is replaced. Kubernetes stays at {version}, so Cluster API does not hold the worker pools back: the control plane and the worker pools are replaced at the same time, one new machine per pool at a time (one extra machine per pool while it runs). Node image {fromImage} to {image}. The Release is written with the strategy Replace first, then the Cluster is changed once.'
+    progress: 'Replacing machines: {replaced} of {total} are new machines of node image {image} and Kubernetes {version}.'
+    progressByVersion: 'Replacing machines: {replaced} of {total} run Kubernetes {version}. The machine templates could not be read, so old machines of the same version are counted too.'
     strategyUnknown: 'the Lifecycle Manager of this cluster does not know the upgrade strategy Replace (the cluster dropped the field in a dry run). Nothing was written. Upgrade the cluster in place once, to a release whose Lifecycle Manager knows it'
     clusterFailed: 'The Release was written with the strategy Replace, but the Cluster could not be changed: {error}. No machine is being replaced. Read the page again and start the upgrade once more, or give the upgrade up.'
     block:

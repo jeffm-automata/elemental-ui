@@ -808,3 +808,100 @@ export function replaceProgress(cluster: any, machines: any[] | null | undefined
     message: condition?.status === 'True' ? '' : `${ condition?.message || '' }`,
   };
 }
+
+/** The pools of a cluster as the page reads them, to know which machine template each machine is made from */
+export interface ReplacementPools {
+  controlPlane: any;
+  machineDeployments: any[] | null | undefined;
+  /** The machine templates (HarvesterMachineTemplate) of the namespace by name; null when they could not be read */
+  templates: Record<string, any> | null | undefined;
+}
+
+export interface ReplacementProgress {
+  done: boolean;
+  replaced: number;
+  total: number;
+  message: string;
+  /** 'machine': replaced = new machines of the target; 'version': the templates are unknown, counted by version only */
+  by: 'machine' | 'version';
+  /** The node image the Cluster names (the target of the replacement) */
+  image: string;
+}
+
+const MACHINE_CONTROL_PLANE_LABEL = 'cluster.x-k8s.io/control-plane';
+const MACHINE_DEPLOYMENT_LABEL = 'cluster.x-k8s.io/deployment-name';
+
+function createdAt(o: any): number {
+  const t = Date.parse(`${ o?.metadata?.creationTimestamp || '' }`);
+
+  return Number.isNaN(t) ? NaN : t;
+}
+
+/**
+ * Where a replacement stands, counted by MACHINE, not by Kubernetes version (L49, finding 2: "4 of 4 are machines of
+ * v1.37.2" before any machine was replaced, because a release that changes only the node image keeps the version).
+ *
+ * A machine counts as replaced when it is a NEW machine of the target: it runs the Kubernetes version the Cluster
+ * names, and it was made from the current machine template of its pool, and that template names the node image the
+ * Cluster names. "Made from the current template" is read from the times Cluster API gives: Cluster API makes a new
+ * machine template when the image changes (template rotation) and points the pool at it, so a machine created
+ * before that template cannot have been made from it. This is the same fact the Lifecycle Manager counts since
+ * 0.3.1-e3p.22 (a node runs the target kubelet and the operating system image of the release), read from the
+ * management cluster instead of from the nodes, so the line is right also while the workload cluster cannot be read.
+ *
+ * When the templates cannot be read the count falls back to the version (by: 'version'), and the page says so.
+ */
+export function replacementProgress(cluster: any, machines: any[] | null | undefined, pools: ReplacementPools): ReplacementProgress {
+  const byVersion = replaceProgress(cluster, machines);
+  const t = cluster?.spec?.topology || {};
+  const image = `${ variableOf(t.variables, 'image') || '' }`;
+
+  // An empty list is what the page has when the templates could not be read: not a cluster without templates
+  if (!pools?.templates || !Object.keys(pools.templates).length || !image) {
+    return {
+      ...byVersion, by: 'version', image
+    };
+  }
+  const templates = pools.templates;
+  const cpTemplate = pools.controlPlane?.spec?.machineTemplate?.spec?.infrastructureRef?.name || pools.controlPlane?.spec?.machineTemplate?.infrastructureRef?.name || '';
+  const mdTemplate = (name: string) => `${ (pools.machineDeployments || []).find((md: any) => md?.metadata?.name === name)?.spec?.template?.spec?.infrastructureRef?.name || '' }`;
+  const imageOf = (template: any) => `${ (template?.spec?.template?.spec?.volumes || []).find((v: any) => !!v?.imageName)?.imageName || '' }`;
+
+  const isNew = (m: any) => {
+    if (m?.metadata?.deletionTimestamp || m?.spec?.version !== t.version) {
+      return false;
+    }
+    const labels = m?.metadata?.labels || {};
+    const name = MACHINE_CONTROL_PLANE_LABEL in labels ? cpTemplate : mdTemplate(`${ labels[MACHINE_DEPLOYMENT_LABEL] || '' }`);
+    const template = name ? templates[name] : null;
+
+    if (!template || imageOf(template) !== image) {
+      return false;
+    }
+    const made = createdAt(m);
+    const rotated = createdAt(template);
+
+    return !Number.isNaN(made) && !Number.isNaN(rotated) && made >= rotated;
+  };
+  const all = machines || [];
+  const replaced = all.filter(isNew).length;
+
+  return {
+    ...byVersion,
+    done: byVersion.done && replaced === all.length,
+    replaced,
+    by:   'machine',
+    image,
+  };
+}
+
+/**
+ * The order in which Cluster API replaces the machines, for the text of the plan (L49, finding 3). The control plane
+ * is replaced one machine at a time (the class's rolloutStrategy: maxSurge 1). Cluster API holds the worker pools back
+ * until the control plane runs the new version only when the Kubernetes VERSION changes; for a target that changes only
+ * the node image the worker pools are replaced at the same time as the control plane, one new machine per pool at a
+ * time (MachineDeployment default: maxSurge 1, maxUnavailable 0).
+ */
+export function replaceOrder(plan: { version: string; from: { version: string } } | null | undefined): 'controlPlaneFirst' | 'together' {
+  return plan && plan.version && plan.version !== plan.from?.version ? 'controlPlaneFirst' : 'together';
+}

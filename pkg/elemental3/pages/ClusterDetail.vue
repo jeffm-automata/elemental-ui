@@ -20,7 +20,7 @@ import {
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
 import { nodeImagePlan, nodeImagesOfRelease } from '../lib/nodeimage';
 import {
-  autoReplaceTopology, classRefOf, nodeImageBlocked, rebuildVersionGap, relabelTopology, releaseStrategy, replacePlan, replaceProgress, replaceRelease, resizeTopology,
+  autoReplaceTopology, classRefOf, nodeImageBlocked, rebuildVersionGap, relabelTopology, releaseStrategy, replaceOrder, replacePlan, replaceRelease, replacementProgress, resizeTopology,
   rotateTopology, scaleTopology, scheduleTopology, topologyPoolName
 } from '../lib/topology';
 import {
@@ -960,6 +960,11 @@ export default {
       });
     },
 
+    /** The text of the plan: the control plane first only when the Kubernetes version changes (L49, finding 3) */
+    replacePlanKey() {
+      return replaceOrder(this.replace) === 'controlPlaneFirst' ? 'elemental3.replaceUpgrade.plan' : 'elemental3.replaceUpgrade.planTogether';
+    },
+
     replaceBlocks() {
       return this.replace.blocks.map((b) => this.t(`elemental3.replaceUpgrade.block.${ b.code }`, b.params || {}, true));
     },
@@ -970,7 +975,10 @@ export default {
         return null;
       }
 
-      return replaceProgress(this.cluster, this.machines);
+      // Counted by machine (new machines of the target's node image), not by version: L49, finding 2
+      return replacementProgress(this.cluster, this.machines, {
+        controlPlane: this.controlPlane, machineDeployments: this.machineDeployments, templates: this.templates
+      });
     },
 
     /** What to do about the machine templates after an upgrade in place (lib/nodeimage.ts) */
@@ -3193,7 +3201,7 @@ export default {
             class="text-muted e3-small mt-5"
             data-testid="elemental3-replace-upgrade-plan"
           >
-            {{ t('elemental3.replaceUpgrade.plan', { image: replace.image.name, version: replace.version, fromImage: replace.from.image, fromVersion: replace.from.version }, true) }}
+            {{ t(replacePlanKey, { image: replace.image.name, version: replace.version, fromImage: replace.from.image, fromVersion: replace.from.version }, true) }}
           </div>
           <div
             v-if="replaceMachines && target && replace.blocks.length"
@@ -3213,7 +3221,7 @@ export default {
           class="e3-small mb-10"
           data-testid="elemental3-replace-upgrade-progress"
         >
-          {{ t('elemental3.replaceUpgrade.progress', { replaced: replacing.replaced, total: replacing.total, version: cluster.spec.topology.version }, true) }}
+          {{ t(replacing.by === 'machine' ? 'elemental3.replaceUpgrade.progress' : 'elemental3.replaceUpgrade.progressByVersion', { replaced: replacing.replaced, total: replacing.total, version: cluster.spec.topology.version, image: replacing.image }, true) }}
           <span
             v-if="replacing.message"
             class="text-muted"
