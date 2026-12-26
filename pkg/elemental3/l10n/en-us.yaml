@@ -790,7 +790,7 @@ elemental3:
     note: 'A node whose operating system upgrade is interrupted boots the snapshot it ran before, and the Lifecycle Manager retries a failed node three times by itself. A node it gave up on stays cordoned until its upgrade succeeds. "Retry" starts the three retries again; it changes no version.'
     noteFallback: 'A node that fell back from its trial boot is not retried by itself: the upgrade stops there and the node runs the operating system it ran before (made schedulable again by Lifecycle Manager 0.3.1-e3p.24 or later; an older one leaves it cordoned). Trying it again is offered above.'
     retry: 'Retry'
-    retryRequested: 'Retry asked for at {time}'
+    retryRequested: 'Retry requested at {time}'
     retryFailed: 'The retry could not be asked for: {error}'
   imported:
     where: imported

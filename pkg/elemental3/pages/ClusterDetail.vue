@@ -49,6 +49,7 @@ import {
   IMPORTED_NS, importedPageState, importedState, installedCandidates, sectionsFor
 } from '../lib/imported';
 import { LIST_ROUTE, BLANK_CLUSTER } from '../product';
+import { plainTextMixin } from '../lib/text';
 
 const MGMT_API = '/k8s/clusters/local';
 const OWNER_LABEL = 'cluster-api.cattle.io/capi-cluster-owner';
@@ -77,6 +78,9 @@ function httpStatus(e) {
  */
 export default {
   name: 'Elemental3ClusterDetail',
+
+  // C60: texts as plain text; Vue escapes them once (lib/text.ts)
+  mixins: [plainTextMixin],
 
   components: {
     Loading, Tabbed, Tab, LabeledSelect, Banner

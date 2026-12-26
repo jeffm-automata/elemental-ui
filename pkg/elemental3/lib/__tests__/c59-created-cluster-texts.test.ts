@@ -104,8 +104,4 @@ describe('(e) the fallback banner offers the retry on request, with a plain warn
   });
 });
 
-describe('version', () => {
-  it('is 0.7.23', () => {
-    expect(JSON.parse(read('package.json')).version).toBe('0.7.23');
-  });
-});
+// The version check moved to c60-plain-text.test.ts (0.7.24).

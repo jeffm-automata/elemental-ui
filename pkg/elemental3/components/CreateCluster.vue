@@ -23,6 +23,7 @@ import { makeIdentity } from '../lib/credential';
 import {
   CLASS_API, CLASS_CREATE, TEMPLATE_NAMESPACE, buildClassObjects, classOptions, fixedField, needsCloudConfig, withFixedValues
 } from '../lib/topology';
+import { plainTextMixin } from '../lib/text';
 
 const MGMT_API = '/k8s/clusters/local';
 const PLACEHOLDER_UID = '00000000-0000-0000-0000-000000000000';
@@ -36,6 +37,9 @@ const PLACEHOLDER_UID = '00000000-0000-0000-0000-000000000000';
  */
 export default {
   name: 'Elemental3CreateCluster',
+
+  // C60: texts as plain text; Vue escapes them once (lib/text.ts)
+  mixins: [plainTextMixin],
 
   emits: ['update:value'],
 

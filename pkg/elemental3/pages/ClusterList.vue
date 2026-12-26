@@ -13,6 +13,7 @@ import { errorText } from '../lib/harvester';
 import { Elemental3HarvesterProvisioner } from '../provisioner';
 import { IMPORTED_NS, importCandidate, importedRows, releaseApiAnswer } from '../lib/imported';
 import { DETAIL_ROUTE, BLANK_CLUSTER } from '../product';
+import { plainTextMixin } from '../lib/text';
 
 const MGMT_API = '/k8s/clusters/local';
 const OWNER_LABEL = 'cluster-api.cattle.io/capi-cluster-owner';
@@ -36,6 +37,9 @@ function httpStatus(e) {
  */
 export default {
   name: 'Elemental3ClusterList',
+
+  // C60: texts as plain text; Vue escapes them once (lib/text.ts)
+  mixins: [plainTextMixin],
 
   components: { Loading, Banner },
 
