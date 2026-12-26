@@ -1155,9 +1155,12 @@ export interface Readiness {
   checks: ReadinessCheck[];
   /**
    * Why the state is 'waiting': 'catchUp' when the only thing in the way is the Lifecycle Manager bringing
-   * machines that joined later to the applied release (0.7.11), else 'setup' (Rancher after the import).
+   * machines that joined later to the applied release (0.7.11); 'upgrade' when the only thing in the way is plans
+   * of the Lifecycle Manager itself (names starting with "elemental-") left open by an upgrade that stopped, for
+   * instance at a node that fell back from its trial boot (C59, L54); else 'setup' (Rancher setting up its agent and
+   * upgrade controller, on an imported cluster and on one Rancher created alike).
    */
-  because?: 'setup' | 'catchUp';
+  because?: 'setup' | 'catchUp' | 'upgrade';
 }
 
 /**
@@ -1251,6 +1254,9 @@ export function planPendingNodes(plan: any, nodes?: any[] | null): string[] {
   }).map((n) => `${ n.metadata?.name }`);
 }
 
+/** Plans of the Lifecycle Manager (OS, Kubernetes, pre-pull, node probe) are named so; Rancher's are not. */
+export const LCM_PLAN_PREFIX = 'elemental-';
+
 export function upgradeReadiness(f: ReadinessFacts): Readiness {
   const checks: ReadinessCheck[] = [];
 
@@ -1323,6 +1329,7 @@ export function upgradeReadiness(f: ReadinessFacts): Readiness {
     });
   } else {
     const waiting: string[] = [];
+    let othersOpen = false;
 
     f.plans.forEach((p) => {
       const name = `${ p.metadata?.name }`;
@@ -1335,6 +1342,7 @@ export function upgradeReadiness(f: ReadinessFacts): Readiness {
 
       if (applying.length || open || pending.length) {
         waiting.push(on ? `${ name } (${ on })` : name);
+        othersOpen = othersOpen || !name.startsWith(LCM_PLAN_PREFIX);
       }
     });
 
@@ -1349,8 +1357,12 @@ export function upgradeReadiness(f: ReadinessFacts): Readiness {
         }
       });
     } else {
+      // C59 (L54): only plans of the Lifecycle Manager are open and no upgrade runs (the page asks only then): an
+      // upgrade that stopped left them, not Rancher's set-up
+      const code = waiting.length === 0 ? 'ok' : (othersOpen ? 'applying' : 'lcmOpen');
+
       checks.push({
-        key: 'plans', passed: waiting.length === 0, code: waiting.length === 0 ? 'ok' : 'applying', params: { plans: waiting.join('; '), count: f.plans.length }
+        key: 'plans', passed: waiting.length === 0, code, params: { plans: waiting.join('; '), count: f.plans.length }
       });
     }
   }
@@ -1359,8 +1371,19 @@ export function upgradeReadiness(f: ReadinessFacts): Readiness {
   const verdict: ReadinessState = all.includes(false) ? 'waiting' : (all.every((x) => x === true) ? 'ready' : 'unknown');
   const failing = checks.filter((c) => c.passed === false);
 
+  let because: Readiness['because'];
+
+  if (verdict === 'waiting') {
+    because = 'setup';
+    if (failing.every((c) => c.key === 'plans' && c.code.startsWith('catchUp'))) {
+      because = 'catchUp';
+    } else if (failing.every((c) => c.key === 'plans' && c.code === 'lcmOpen')) {
+      because = 'upgrade';
+    }
+  }
+
   return {
-    state: verdict, checks, because: verdict !== 'waiting' ? undefined : (failing.every((c) => c.key === 'plans' && c.code.startsWith('catchUp')) ? 'catchUp' : 'setup')
+    state: verdict, checks, because
   };
 }
 
@@ -1373,4 +1396,17 @@ export function pickedText(value: any): string {
   const v = value && typeof value === 'object' ? (value.value ?? value.label ?? '') : (value ?? '');
 
   return `${ v }`.trim();
+}
+
+/**
+ * C59 (L54): the key of the note under the failed attempts. While the upgrade runs the job starts again by itself;
+ * after it, each was tried again, except when a node fell back from its trial boot: then the upgrade stopped there and
+ * nothing was tried again by itself.
+ */
+export function failedAttemptsNote(upgradeRunning: boolean, fallbacks: number): string {
+  if (upgradeRunning) {
+    return 'elemental3.failedAttempts.running';
+  }
+
+  return fallbacks > 0 ? 'elemental3.failedAttempts.overFallback' : 'elemental3.failedAttempts.over';
 }

@@ -621,11 +621,13 @@ elemental3:
   readiness:
     title:
       ready: Ready for an upgrade
-      waiting: 'Not ready for an upgrade yet: Rancher is still setting up the imported cluster'
+      waiting: 'Not ready for an upgrade yet: Rancher is still setting up its agent on the cluster'
       unknown: Could not check whether the cluster is ready for an upgrade
       catchUp: 'Not ready for another upgrade yet: machines that joined later are being brought to the applied release'
+      upgrade: 'Not ready for another upgrade yet: the last upgrade stopped with plans of the Lifecycle Manager still open'
     explain:
-      waiting: 'After the import Rancher replaces the upgrade controller in the cluster with its own and installs its node agent. This needs no action and usually takes 5 to 35 minutes. An upgrade started earlier fails on every node until Rancher is done, so Upgrade stays disabled until the checks below pass. This page checks again every 10 seconds.'
+      waiting: 'When a cluster joins Rancher (imported, or created by Rancher and then imported by Rancher Turtles) Rancher replaces the upgrade controller in the cluster with its own and installs its node agent. This needs no action and usually takes 5 to 35 minutes. An upgrade started earlier fails on every node until Rancher is done, so Upgrade stays disabled until the checks below pass. This page checks again every 10 seconds.'
+      upgrade: 'The Lifecycle Manager''s own upgrade plans (named "elemental-...") are still open on the cluster because the last upgrade stopped before it reached every node (see the release below). Upgrade stays disabled while they are open, so that two upgrades do not work on the same nodes. This is not Rancher''s set-up and does not end by waiting.'
       unknown: 'One of the checks below could not be read with your account. If the cluster was imported less than about 35 minutes ago, Rancher may still be replacing its upgrade controller, and an upgrade started now can fail on every node until that is done. Upgrade is not disabled.'
       catchUp: 'The Lifecycle Manager is upgrading machines that joined the cluster after the release was applied. This needs no action. Upgrade stays disabled until they are done, so that two upgrades do not work on one node.'
     lifecycleManager:
@@ -648,6 +650,7 @@ elemental3:
     plans:
       ok: 'Rancher''s node agent is installed on every node: no plan of the upgrade controller is open'
       applying: 'Not yet applied to every node: {plans}'
+      lcmOpen: 'Open plans of the Lifecycle Manager, left by the upgrade that stopped: {plans}'
       catchUp: 'The Lifecycle Manager is bringing {nodeCount, plural, =0 {a machine} =1 {machine {nodes}} other {machines {nodes}}} to the applied release'
       catchUpFailed: 'The Lifecycle Manager could not bring {nodeCount, plural, =0 {a machine} =1 {machine {nodes}} other {machines {nodes}}} to the applied release (see the release above)'
       unread: 'The plans of the upgrade controller could not be read'
@@ -656,7 +659,7 @@ elemental3:
     note: 'One Release object is written for {manifest}. The Lifecycle Manager in the cluster then upgrades the OS, Kubernetes and the applications, node by node.'
     settled:
       ok: 'Rancher has finished setting up the imported cluster (see "Ready for an upgrade" above)'
-      failed: '{because, select, catchUp {Machines that joined later are still being brought to the applied release (see "Not ready for another upgrade yet" above)} other {Rancher is still setting up the imported cluster (see "Not ready for an upgrade yet" above)}}'
+      failed: '{because, select, catchUp {Machines that joined later are still being brought to the applied release (see "Not ready for another upgrade yet" above)} upgrade {Plans of the Lifecycle Manager are still open from the upgrade that stopped (see "Not ready for another upgrade yet" above)} other {Rancher is still setting up its agent on the cluster (see "Not ready for an upgrade yet" above)}}'
       unknown: 'Whether Rancher has finished setting up the imported cluster could not be checked'
     nodesReady:
       ok: 'All {count} nodes are Ready'
@@ -743,11 +746,14 @@ elemental3:
   trialFallback:
     title: '{count, plural, =1 {One node} other {# nodes}} fell back from the trial boot of the new operating system: the upgrade stops here'
     node: '{time}, node {node}, phase {phase}: the new snapshot did not become healthy, and the node booted the snapshot it ran before by itself.'
-    next: 'The node runs its previous operating system and the cluster keeps serving; nodes not upgraded yet are left as they are. Find out why on the node ("elemental3ctl boot status", the journal of the trial boot), then set a later release. This version does not offer to try the same release on that node again.'
+    next: 'The node runs its previous operating system and the cluster keeps serving; nodes not upgraded yet are left as they are. Find out why on the node ("elemental3ctl boot status", the journal of the trial boot), then set a later release, or try this release on the node once more.'
+    retry: 'Try this release on {count, plural, =1 {this node} other {these nodes}} again'
+    retryWarning: 'Only after the cause is fixed. The node is cordoned, drained and upgraded again with a new trial boot; if the cause is still there it falls back again, about 15 to 20 minutes later, and the upgrade stops again. Needs Lifecycle Manager 0.3.1-e3p.24 or later in the cluster: an older one leaves the node as it is.'
   failedAttempts:
     title: '{count, plural, =1 {One attempt of an upgrade job} other {# attempts of upgrade jobs}} ended without success'
     running: ' The job starts again by itself; this is not a failed upgrade. A node that restarts before its new system is installed boots the system it ran before.'
     over: ' Each was tried again by itself. Kept because the pods and their logs are removed when a phase has ended.'
+    overFallback: ' Not tried again: the upgrade stopped where a node fell back from its trial boot (see above). Kept because the pods and their logs are removed when a phase has ended.'
     container: '{time}, node {node}: container {container} of {plan} ended with exit code {exitCode} ({reason}).'
     pod: '{time}, node {node}: the pod of {plan} failed ({reason}).'
   giveUp:
@@ -782,6 +788,7 @@ elemental3:
     retrying: 'A node upgrade failed and the Lifecycle Manager is trying again by itself ({phases}).{hasNodes, select, yes { Node: {nodes}.} other {}} Nothing needs to be done.'
     gaveUp: 'The Lifecycle Manager gave up after three retries ({phases}).{hasNodes, select, yes { Node: {nodes}.} other {}} The other nodes keep running the release they have.'
     note: 'A node whose operating system upgrade is interrupted boots the snapshot it ran before, and the Lifecycle Manager retries a failed node three times by itself. A node it gave up on stays cordoned until its upgrade succeeds. "Retry" starts the three retries again; it changes no version.'
+    noteFallback: 'A node that fell back from its trial boot is not retried by itself: the upgrade stops there and the node runs the operating system it ran before (made schedulable again by Lifecycle Manager 0.3.1-e3p.24 or later; an older one leaves it cordoned). Trying it again is offered above.'
     retry: 'Retry'
     retryRequested: 'Retry asked for at {time}'
     retryFailed: 'The retry could not be asked for: {error}'

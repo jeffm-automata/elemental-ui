@@ -14,7 +14,7 @@ import {
 } from '../lib/status';
 import {
   DEFAULT_ROLLOUT, RELEASE_API, appliedVersion, buildRelease, catchUp, clusterPreflight, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed, releaseProgress,
-  failedAttempts, trialFallbacks, fitRollout, giveUp, isMissingRight, refusalReason, retryPatch, rolloutOf, rolloutProblems, targetFor, upgradeFailure,
+  failedAttempts, failedAttemptsNote, trialFallbacks, fitRollout, giveUp, isMissingRight, refusalReason, retryPatch, rolloutOf, rolloutProblems, targetFor, upgradeFailure,
   pickedText, runningByPool, upgradePhases, upgradeReadiness, upgradeState, SUC_CHART_SETTING, SUC_NAME, SUC_NAMESPACE
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
@@ -1059,7 +1059,16 @@ export default {
 
     /** Title and explanation of the readiness box: the reason for waiting is not always Rancher's set-up */
     readinessText() {
-      return this.readiness && this.readiness.state === 'waiting' && this.readiness.because === 'catchUp' ? 'catchUp' : (this.readiness ? this.readiness.state : '');
+      if (this.readiness && this.readiness.state === 'waiting' && (this.readiness.because === 'catchUp' || this.readiness.because === 'upgrade')) {
+        return this.readiness.because;
+      }
+
+      return this.readiness ? this.readiness.state : '';
+    },
+
+    /** C59 (L54): the note under the failed attempts; after a fallback nothing is tried again by itself */
+    attemptsNote() {
+      return failedAttemptsNote(this.upgradeRunning, this.lcmTrialFallbacks.length);
     },
 
     /** C58: nodes that fell back from the trial boot of their new operating system (Release status.trialFallbacks) */
@@ -1096,7 +1105,7 @@ export default {
       const entry = this.releasesFrom === 'catalog' ? (this.picked || null) : undefined;
 
       return preflight(this.nodeList, this.release, this.target, this.dryRunFor === this.targetText ? this.dryRunError : undefined, this.currentRelease?.version, this.readiness ? this.readiness.state : 'unknown', entry)
-        .map((c) => (c.key === 'settled' ? { ...c, params: { ...c.params, because: this.readinessText === 'catchUp' ? 'catchUp' : 'setup' } } : c));
+        .map((c) => (c.key === 'settled' ? { ...c, params: { ...c.params, because: ['catchUp', 'upgrade'].includes(this.readinessText) ? this.readinessText : 'setup' } } : c));
     },
 
     /** What is wrong with the rollout options as typed; empty when they can be sent */
@@ -3694,6 +3703,28 @@ export default {
                   </li>
                 </ul>
                 <span class="e3-small">{{ t('elemental3.trialFallback.next', {}, true) }}</span>
+                <div
+                  v-if="!upgradeRunning"
+                  class="mt-5"
+                  data-testid="elemental3-trial-fallback-retry-box"
+                >
+                  <p class="e3-small mb-5">
+                    <i class="icon icon-warning" /> {{ t('elemental3.trialFallback.retryWarning', {}, true) }}
+                  </p>
+                  <button
+                    type="button"
+                    class="btn btn-sm role-secondary"
+                    :disabled="!!busy"
+                    data-testid="elemental3-trial-fallback-retry"
+                    @click="retryUpgrade"
+                  >
+                    {{ t('elemental3.trialFallback.retry', { count: lcmTrialFallbacks.length }, true) }}
+                  </button>
+                  <span
+                    v-if="failure.retryRequested"
+                    class="text-muted e3-small ml-10"
+                  >{{ t('elemental3.failure.retryRequested', { time: short(failure.retryRequested) }) }}</span>
+                </div>
               </div>
             </Banner>
           </div>
@@ -3704,7 +3735,7 @@ export default {
             :data-count="lcmFailedAttempts.length"
           >
             <b>{{ t('elemental3.failedAttempts.title', { count: lcmFailedAttempts.length }, true) }}</b>
-            <span class="text-muted e3-small">{{ t(upgradeRunning ? 'elemental3.failedAttempts.running' : 'elemental3.failedAttempts.over') }}</span>
+            <span class="text-muted e3-small">{{ t(attemptsNote) }}</span>
             <ul class="e3-checks">
               <li
                 v-for="a in lcmFailedAttempts"
@@ -3751,7 +3782,16 @@ export default {
             >
               {{ failure.message }}
             </div>
-            <p class="text-muted e3-small mt-5 mb-5">
+            <p
+              v-if="lcmTrialFallbacks.length"
+              class="text-muted e3-small mt-5 mb-5"
+            >
+              {{ t('elemental3.failure.noteFallback', {}, true) }}
+            </p>
+            <p
+              v-else
+              class="text-muted e3-small mt-5 mb-5"
+            >
               {{ t('elemental3.failure.note', {}, true) }}
             </p>
             <button

@@ -1175,8 +1175,14 @@ describe('what the second full lab run found', () => {
       passed: false, code: 'catchUp', params: { nodes: 'md-0-x', nodeCount: 1 }
     });
 
-    // The same open plan without a catch-up is Rancher's set-up, as before
-    const setup = upgradeReadiness(ready);
+    // The same open plan of the Lifecycle Manager without a catch-up was called Rancher's set-up until 0.7.22; L54 showed it
+    // on a created cluster whose upgrade had stopped at a fallback. It is the stopped upgrade (C59). A plan of Rancher's
+    // is still the set-up.
+    const stopped = upgradeReadiness(ready);
+
+    expect(stopped.because).toBe('upgrade');
+    expect(stopped.checks.find((c) => c.key === 'plans')?.code).toBe('lcmOpen');
+    const setup = upgradeReadiness({ ...ready, plans: [...ready.plans, { metadata: { name: 'system-agent-upgrader' }, status: { applying: ['md-0-x'] } }] });
 
     expect(setup.because).toBe('setup');
     expect(setup.checks.find((c) => c.key === 'plans')?.code).toBe('applying');
