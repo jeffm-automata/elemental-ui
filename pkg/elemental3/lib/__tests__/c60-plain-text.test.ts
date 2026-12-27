@@ -102,8 +102,4 @@ describe('plainTextMixin', () => {
   });
 });
 
-describe('version', () => {
-  it('is 0.7.24', () => {
-    expect(JSON.parse(read('package.json')).version).toBe('0.7.24');
-  });
-});
+// The version check moved to c63-batch-upgrade.test.ts (0.7.25).

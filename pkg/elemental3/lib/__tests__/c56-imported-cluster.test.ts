@@ -191,7 +191,12 @@ describe('page bindings', () => {
     expect(list).toContain("requestOptions('get', `/k8s/clusters/${ m.id }/apis/${ RELEASE_API.group }/${ RELEASE_API.version }/${ RELEASE_API.resource }`)");
     expect(list).toContain('v-for="r in allRows"');
     expect(list).toContain('namespace: IMPORTED_NS, id: r.id');
-    expect(list).not.toMatch(/requestOptions\('(post|patch|put|delete)'/);
+    // C63: the batch upgrade writes from the list (lib/batch.ts; checked in c63-batch-upgrade.test.ts); the rest stays GET only
+    const batchStart = list.indexOf('// ---- C63 (J-UPGRADE-08)');
+    const batchEnd = list.indexOf('    stateColor(state)');
+
+    expect(batchStart > 0 && batchEnd > batchStart).toBe(true);
+    expect(list.slice(0, batchStart) + list.slice(batchEnd)).not.toMatch(/requestOptions\('(post|patch|put|delete)'/);
   });
 
   it('every text the imported page uses exists', () => {

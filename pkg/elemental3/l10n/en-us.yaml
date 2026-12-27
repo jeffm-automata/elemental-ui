@@ -115,6 +115,76 @@ elemental3:
     created: Created
     empty: No Elemental 3 clusters that you can read.
     scope: 'You are not allowed to {right} in all namespaces. Listing the {count} namespaces you can see one by one.'
+  batch:
+    open: 'Upgrade selected ({count})'
+    select: Select for an upgrade of several clusters
+    selectCluster: 'Select {name}'
+    importedNot: 'A cluster brought in with "Import Existing" is upgraded from its own page: the queue of a batch is recorded on Cluster API clusters, which it does not have.'
+    column: Batch upgrade
+    title: 'Upgrade {count, plural, =1 {1 cluster} other {# clusters}} in one action'
+    description: 'Each cluster gets the same change as the Upgrade button of its page: one Release object naming the chosen release; the Lifecycle Manager in the cluster then upgrades it node by node. Only releases valid for every selected cluster are offered. The clusters are started in the order of this list.'
+    target: Release
+    choose: Choose a release
+    concurrency: Clusters at the same time
+    onFailureLabel: When a cluster fails
+    onFailure:
+      stop: start no further cluster
+      continue: go on with the others
+    noCommon: 'No release is valid for every selected cluster. Releases valid for some of them are listed below with the clusters that exclude them; leave those clusters out to be offered the release.'
+    notForAll: '{version} is valid for {count, plural, =1 {1 selected cluster} other {# selected clusters}} only, not offered. Excluded by {why}.'
+    excludedBy: '{name} ({why})'
+    result: Result of the checks
+    checks: Checks
+    checking: Checking…
+    willStart: Will be upgraded
+    excluded: Left out
+    plan: '{count} of {total} selected clusters will be upgraded, {limit} at a time. The others are left out for the reasons shown.'
+    limitNote: 'The queue moves only while a page of this list is open, here or in another browser. Clusters that have started finish by themselves; clusters that wait, wait until a page of this list is opened again.'
+    start: 'Start the upgrade of {count, plural, =1 {1 cluster} other {# clusters}}'
+    cancel: Cancel
+    stop: Stop the batch
+    clear: Clear this batch from the list
+    summary: 'Batch {id}: upgrade to {version}, {limit} at a time, when a cluster fails: {onFailure}. {applied} applied, {upgrading} upgrading, {queued} waiting, {failed} failed, {stopped} not started (of {total}; {visible} visible to you).'
+    stoppedByUser: 'The batch was stopped: clusters that had not started were not started.'
+    stoppedByFailure: 'Stopped because {clusters} failed: clusters that had not started were not started. Clusters already upgrading went on.'
+    joinFailed: 'These clusters could not be put into the batch and are not upgraded: {clusters}'
+    stepFailed: 'The batch upgrade could not move on: {error}'
+    notReachable: Rancher does not reach this cluster
+    phase:
+      queued: 'Waiting to upgrade to {version}'
+      starting: 'Starting the upgrade to {version}'
+      running: 'Upgrading to {version}'
+      retrying: 'Upgrading to {version}, a node is retried by the Lifecycle Manager'
+      held: 'Held by the checks of the Lifecycle Manager'
+      unknown: 'Upgrading to {version} (the cluster cannot be reached right now)'
+      applied: '{version} applied'
+      failed: 'Upgrade to {version} failed'
+      stopped: 'Not started'
+    reason:
+      notWritten: 'the Release does not name the target two minutes after the start (it names {detail}): the page that started it was closed before the write, or the Release was changed since'
+      upgradeFailed: '{detail}'
+      preflightHeld: 'the checks of the Lifecycle Manager held it for more than 10 minutes: {detail}'
+      writeRefused: 'the cluster refused the Release: {detail}'
+      busy: 'another upgrade (to {detail}) was started on this cluster while it waited'
+      failure: 'a cluster of the batch failed ({detail})'
+      byUser: 'the batch was stopped'
+    check:
+      reachable:
+        ok: Rancher reaches the cluster
+        failed: 'Rancher does not reach the cluster: its nodes and Release cannot be read and the upgrade cannot be written'
+        unknown: Whether Rancher reaches the cluster is not known
+      notInBatch:
+        ok: The cluster is in no other running batch
+        failed: 'The cluster is in batch {batch}, which is still running'
+        unknown: Whether the cluster is in another batch is not known
+      notRollingOut:
+        ok: Nothing is being rolled out
+        failed: 'Cluster API is replacing machines ({what}); an upgrade in place does not start meanwhile'
+        unknown: Whether machines are being replaced is not known
+      canRecord:
+        ok: The place in the queue can be recorded on the cluster
+        failed: 'Your account may not patch this Cluster, so its place in the queue cannot be recorded (missing right: patch clusters.cluster.x-k8s.io)'
+        unknown: 'Whether the place in the queue can be recorded on the cluster could not be checked'
   rights:
     title: 'Parts of this page are empty or disabled because your account lacks these rights on the management cluster:'
     missing: 'Not available to your account. Missing right: {right}.'

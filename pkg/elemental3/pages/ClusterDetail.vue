@@ -20,7 +20,7 @@ import {
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
 import { nodeImagePlan, nodeImagesOfRelease } from '../lib/nodeimage';
 import {
-  autoReplaceTopology, classRefOf, nodeImageBlocked, rebuildVersionGap, relabelTopology, releaseStrategy, replaceOrder, replacePlan, replaceRelease, replacementProgress, resizeTopology,
+  autoReplaceTopology, classRefOf, nodeImageBlocked, rebuildVersionGap, relabelTopology, releaseStrategy, replaceOrder, replacePlan, replacementProgress, resizeTopology,
   rotateTopology, scaleTopology, scheduleTopology, topologyPoolName
 } from '../lib/topology';
 import {
@@ -50,6 +50,7 @@ import {
 } from '../lib/imported';
 import { LIST_ROUTE, BLANK_CLUSTER } from '../product';
 import { plainTextMixin } from '../lib/text';
+import { releaseCollection, releaseWrite } from '../lib/upgrade';
 
 const MGMT_API = '/k8s/clusters/local';
 const OWNER_LABEL = 'cluster-api.cattle.io/capi-cluster-owner';
@@ -2397,21 +2398,16 @@ export default {
     },
 
     releasePath(release) {
-      return `/apis/${ RELEASE_API.group }/${ RELEASE_API.version }/namespaces/${ release.metadata.namespace }/${ RELEASE_API.resource }`;
+      return releaseCollection(release);
     },
 
+    // C63: the request is built by lib/upgrade.ts, which the batch upgrade of the cluster list uses as well
     writeRelease(dryRun) {
-      const built = buildRelease(this.name, this.target, this.release, this.rollout);
-      // By replacement: the Lifecycle Manager makes no upgrade plans and waits for the nodes. In place on a cluster
-      // whose last upgrade was a replacement: the strategy is named again, or the merge patch would leave Replace
-      const obj = this.classMade ? (this.replaceMachines ? replaceRelease(built) : { ...built, spec: { ...built.spec, upgradeStrategy: 'InPlace' } }) : built;
-      const q = dryRun ? '?dryRun=All' : '';
+      const w = releaseWrite({
+        clusterName: this.name, target: this.target, existing: this.release, rollout: this.rollout, classMade: this.classMade, replace: this.replaceMachines, dryRun
+      });
 
-      if (this.release) {
-        return this.workload('patch', `${ this.releasePath(obj) }/${ obj.metadata.name }${ q }`, { spec: obj.spec }, 'application/merge-patch+json');
-      }
-
-      return this.workload('post', `${ this.releasePath(obj) }${ q }`, obj);
+      return this.workload(w.method, w.path, w.body, w.contentType);
     },
 
     /** Pre-flight: the API server and the Lifecycle Manager's admission webhook judge the object without storing it. */
