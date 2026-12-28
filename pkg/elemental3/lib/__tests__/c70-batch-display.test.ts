@@ -393,7 +393,7 @@ describe('L73 obs. 4: the lease writes (not changed)', () => {
 });
 
 describe('version', () => {
-  it('is 0.7.27', () => {
-    expect(JSON.parse(read('package.json')).version).toBe('0.7.27');
+  it('is 0.7.28', () => {
+    expect(JSON.parse(read('package.json')).version).toBe('0.7.28');
   });
 });

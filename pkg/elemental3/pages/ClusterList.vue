@@ -471,6 +471,9 @@ export default {
       this.batchFor = '';
       this.batchLimit = DEFAULT_CONCURRENCY;
       this.batchOnFail = 'stop';
+      // L75: nothing is offered, and no "no release" text is shown, while the release catalog itself is read (the form
+      // said "No release is valid ..." for about a second after it opened)
+      this.batchReading = true;
       const res = await knownReleases(() => this.get(CATALOG_PATH), async() => this.rows.map((r) => r.current).filter((x) => !!x).map((x) => ({ ...x, source: 'cluster' })));
 
       this.known = res.known;
