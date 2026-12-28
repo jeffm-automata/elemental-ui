@@ -322,7 +322,5 @@ describe('the page', () => {
     expect(box.indexOf('elemental3.failure.noteChart')).toBeLessThan(box.indexOf('elemental3.failure.note\''));
   });
 
-  it('is 0.7.26', () => {
-    expect(JSON.parse(read('package.json')).version).toBe('0.7.26');
-  });
+  // The version check moved to c70-batch-display.test.ts (0.7.27).
 });

@@ -21,8 +21,9 @@ import { classRefOf } from '../lib/topology';
 import { rolloutRunning } from '../lib/restore';
 import { releaseWrite } from '../lib/upgrade';
 import {
-  BATCH_ANNOTATION, BATCH_LEASE_ANNOTATION, DEFAULT_CONCURRENCY, advance, annotationSwap, batchPreflight, catalogEntryFor, clearPatch, isActive,
-  joinPatch, memberStatus, newBatch, newBatchId, parseRecord, recordText, releaseChoices, stopBatch, summaries
+  BATCH_ANNOTATION, BATCH_LEASE_ANNOTATION, DEFAULT_CONCURRENCY, FREE_LEASE, advance, annotationSwap, applyingRef, batchPreflight, catalogEntryFor,
+  clearPatch, isActive, joinPatch, memberStatus, newBatch, newBatchId, ownIsNewer, ownWrite, parseRecord, recordText, releaseChoices, stopBatch,
+  summaries, withOwnWrite
 } from '../lib/batch';
 
 const MGMT_API = '/k8s/clusters/local';
@@ -94,6 +95,10 @@ export default {
       batchBusy:    false,
       batchError:   '',
       batchMoving:  false,
+      // C70: the Releases of the selected clusters are being read for the form (the list had not read them yet)
+      batchReading: false,
+      // C70 (L73 obs. 1): this page's last write to each Cluster ("namespace/name"), shown until the list has caught up
+      own:          {},
       // Who this page is for the lease on a batch's queue (lib/batch.ts)
       owner:        `page-${ Math.random().toString(36).slice(2, 10) }`,
     };
@@ -132,7 +137,7 @@ export default {
     /** Releases valid for every selected cluster, and why the others are not (lib/batch.ts releaseChoices) */
     choices() {
       return releaseChoices(this.selectedRows.map((r) => ({
-        key: r.key, name: r.name, current: r.current, kubernetes: r.lowestKubernetes
+        key: r.key, name: r.name, current: r.current, kubernetes: r.lowestKubernetes, applying: applyingRef(this.releases[r.key])
       })), this.known);
     },
 
@@ -161,7 +166,7 @@ export default {
     },
 
     canStartBatch() {
-      return !!this.batchTargetRef && this.batchFor === this.batchTarget && this.batchReady.length > 0 && !this.batchBusy;
+      return !!this.batchTargetRef && this.batchFor === this.batchTarget && this.batchReady.length > 0 && !this.batchBusy && !this.batchReading;
     },
 
     createRoute() {
@@ -261,6 +266,8 @@ export default {
       ]);
       const same = (o, ns, name) => o.metadata?.namespace === ns && o.metadata?.name === name;
 
+      // C70: laid over here, after the reads above, so that a write made while they ran is not undone
+      clusters = this.withOwnWrites(clusters);
       this.rows = clusters.map((c) => {
         const ns = c.metadata.namespace;
         const name = c.metadata.name;
@@ -356,6 +363,42 @@ export default {
       }));
     },
 
+    /**
+     * C70 (L73 obs. 1): Rancher's list can answer with a Cluster as it was before this page's own write for some seconds.
+     * Where this page wrote later than the list read, its write is shown (lib/batch.ts ownIsNewer); once the list has
+     * caught up, or another page wrote after it, the list is shown again.
+     */
+    withOwnWrites(clusters) {
+      const now = Date.now();
+      const own = {};
+      const out = clusters.map((c) => {
+        const key = `${ c.metadata?.namespace }/${ c.metadata?.name }`;
+        const mine = this.own[key];
+
+        if (ownIsNewer(c, mine, now)) {
+          own[key] = mine;
+
+          return withOwnWrite(c, mine);
+        }
+
+        return c;
+      });
+
+      this.own = own;
+
+      return out;
+    },
+
+    /** C70: after a write of this page to a Cluster, the row shows the written state at once (no wait for the list) */
+    remember(key, answer, fallback) {
+      const mine = ownWrite(answer, fallback, Date.now());
+
+      this.own = { ...this.own, [key]: mine };
+      this.rows = this.rows.map((r) => (r.key === key ? {
+        ...r, batch: parseRecord(mine.batch || ''), batchRaw: mine.batch || '', batchLease: mine.lease
+      } : r));
+    },
+
     /** The applied release of every cluster that is reachable through Rancher; the next refresh shows it. */
     async loadApplied() {
       const found = {};
@@ -433,15 +476,28 @@ export default {
       this.known = res.known;
       this.knownFrom = res.from;
       const nodes = {};
+      const reachable = this.selectedRows.filter((r) => r.rancher && r.rancherReady);
 
-      await Promise.allSettled(this.selectedRows.filter((r) => r.rancher && r.rancherReady).map(async(r) => {
-        try {
-          nodes[r.key] = (await this.$store.dispatch('management/request', requestOptions('get', `/k8s/clusters/${ r.rancher }/api/v1/nodes`)))?.items || [];
-        } catch (e) {
-          nodes[r.key] = null;
-        }
-      }));
+      // C70 (L73 obs. 2): a Release the list has not read yet is read now; until then nothing is offered as if the
+      // cluster had none ("not read" is not "absent")
+      this.batchReading = reachable.some((r) => this.releases[r.key] === undefined);
+      await Promise.allSettled([
+        ...reachable.map(async(r) => {
+          try {
+            nodes[r.key] = (await this.$store.dispatch('management/request', requestOptions('get', `/k8s/clusters/${ r.rancher }/api/v1/nodes`)))?.items || [];
+          } catch (e) {
+            nodes[r.key] = null;
+          }
+        }),
+        ...reachable.filter((r) => this.releases[r.key] === undefined).map(async(r) => {
+          const release = await this.readRelease(r);
+
+          this.releases = { ...this.releases, [r.key]: release };
+        }),
+      ]);
+      this.rows = this.rows.map((r) => ({ ...r, current: this.currentOf(r) }));
       this.batchNodes = nodes;
+      this.batchReading = false;
     },
 
     closeBatch() {
@@ -465,11 +521,22 @@ export default {
 
       await Promise.allSettled(this.selectedRows.map(async(r) => {
         const reachable = !!(r.rancher && r.rancherReady);
-        const release = this.releases[r.key];
+        let release = this.releases[r.key];
+        let releaseRead = true;
         let dryRunError;
         let canRecord;
 
-        if (reachable) {
+        // C70 (L73 obs. 2): a Release not read yet is read before the checks; if it cannot be read, the cluster is left
+        // out for that reason and no dry run is sent (a create would be refused when the cluster has a Release)
+        if (reachable && release === undefined) {
+          try {
+            release = await this.readRelease(r);
+            this.releases = { ...this.releases, [r.key]: release };
+          } catch (e) {
+            releaseRead = false;
+          }
+        }
+        if (reachable && releaseRead) {
           try {
             const w = releaseWrite({
               clusterName: r.name, target, existing: release, classMade: r.classMade, dryRun: true
@@ -503,6 +570,7 @@ export default {
           otherBatch:     other,
           rollingOut:     r.rollingOut,
           canRecord,
+          releaseRead,
         });
       }));
       if (key === this.batchTarget) {
@@ -539,7 +607,9 @@ export default {
 
         try {
           await this.get(objectPath(API.cluster, r.namespace, r.name)); // still there
-          await this.$store.dispatch('management/request', requestOptions('patch', `${ MGMT_API }${ objectPath(API.cluster, r.namespace, r.name) }`, joinPatch(record), 'application/merge-patch+json'));
+          const answer = await this.$store.dispatch('management/request', requestOptions('patch', `${ MGMT_API }${ objectPath(API.cluster, r.namespace, r.name) }`, joinPatch(record), 'application/merge-patch+json'));
+
+          this.remember(key, answer, { batch: recordText(record), lease: FREE_LEASE });
         } catch (e) {
           failed.push(`${ r.name }: ${ errorText(e) }`);
         }
@@ -560,7 +630,10 @@ export default {
         const r = rowOf(key);
 
         try {
-          await this.$store.dispatch('management/request', requestOptions('patch', `${ MGMT_API }${ objectPath(API.cluster, r.namespace, r.name) }`, annotationSwap(annotation, raw, next), 'application/json-patch+json'));
+          const answer = await this.$store.dispatch('management/request', requestOptions('patch', `${ MGMT_API }${ objectPath(API.cluster, r.namespace, r.name) }`, annotationSwap(annotation, raw, next), 'application/json-patch+json'));
+          const row = rowOf(key) || r;
+
+          this.remember(key, answer, annotation === BATCH_ANNOTATION ? { batch: next, lease: row.batchLease } : { batch: row.batchRaw || undefined, lease: next });
 
           return true;
         } catch (e) {
@@ -664,7 +737,9 @@ export default {
     async clear(id) {
       for (const r of this.rows.filter((x) => x.batch?.id === id)) {
         try {
-          await this.$store.dispatch('management/request', requestOptions('patch', `${ MGMT_API }${ objectPath(API.cluster, r.namespace, r.name) }`, clearPatch(), 'application/merge-patch+json'));
+          const answer = await this.$store.dispatch('management/request', requestOptions('patch', `${ MGMT_API }${ objectPath(API.cluster, r.namespace, r.name) }`, clearPatch(), 'application/merge-patch+json'));
+
+          this.remember(r.key, answer, {});
         } catch (e) {
           this.batchError = this.t('elemental3.batch.stepFailed', { error: errorText(e) });
         }
@@ -818,6 +893,7 @@ export default {
           {{ t('elemental3.batch.target') }}
           <select
             v-model="batchTarget"
+            :disabled="batchReading"
             data-testid="elemental3-batch-target"
           >
             <option value="">
@@ -854,13 +930,20 @@ export default {
         </label>
       </div>
       <p
-        v-if="!choiceOptions.length"
+        v-if="batchReading"
+        class="text-muted"
+        data-testid="elemental3-batch-reading"
+      >
+        {{ t('elemental3.batch.reading') }}
+      </p>
+      <p
+        v-else-if="!choiceOptions.length"
         data-testid="elemental3-batch-none"
       >
-        {{ t('elemental3.batch.noCommon') }}
+        {{ t(notForAllText.length ? 'elemental3.batch.noCommon' : 'elemental3.batch.noneValid') }}
       </p>
       <ul
-        v-if="notForAllText.length"
+        v-if="notForAllText.length && !batchReading"
         class="e3-batch-notforall"
         data-testid="elemental3-batch-not-for-all"
       >

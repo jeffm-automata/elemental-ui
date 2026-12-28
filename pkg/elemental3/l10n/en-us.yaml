@@ -131,6 +131,8 @@ elemental3:
       stop: start no further cluster
       continue: go on with the others
     noCommon: 'No release is valid for every selected cluster. Releases valid for some of them are listed below with the clusters that exclude them; leave those clusters out to be offered the release.'
+    noneValid: 'No release is valid for any of the selected clusters. A cluster is offered only a release that is newer than the one it runs, is not the one being applied to it already, has the same lineage, is not withdrawn and does not skip a Kubernetes minor version.'
+    reading: 'Reading the Release of the selected clusters; the releases are offered once it is read.'
     notForAll: '{version} is valid for {count, plural, =1 {1 selected cluster} other {# selected clusters}} only, not offered. Excluded by {why}.'
     excludedBy: '{name} ({why})'
     result: Result of the checks
@@ -173,6 +175,10 @@ elemental3:
         ok: Rancher reaches the cluster
         failed: 'Rancher does not reach the cluster: its nodes and Release cannot be read and the upgrade cannot be written'
         unknown: Whether Rancher reaches the cluster is not known
+      releaseRead:
+        ok: The Release of the cluster was read
+        failed: 'The Release of the cluster could not be read yet, so the other checks were not made. Choose the release again to check again.'
+        unknown: Whether the Release of the cluster can be read is not known
       notInBatch:
         ok: The cluster is in no other running batch
         failed: 'The cluster is in batch {batch}, which is still running'
@@ -561,7 +567,7 @@ elemental3:
       reviewRemove: 'Apply removes your values for {chart} from the Release of the cluster; release {version} stays the target. The Lifecycle Manager then goes on with the failed upgrade: it upgrades chart {chart} with the values of the release alone, then the charts after it. No node is upgraded or restarted again.'
       refused: 'The Lifecycle Manager refuses the correction: {error}'
       oldLcm: 'This cluster runs Lifecycle Manager {lcm}. A correction after an upgrade failed on a chart needs Lifecycle Manager {needed} or later.'
-      oldLcmWait: 'This cluster runs Lifecycle Manager {lcm}, which does not report a chart that refuses its values during an upgrade to a new release: the chart phase then stays in progress while the chart is tried again and again, and the Lifecycle Manager refuses any change of the Release, from this page or with kubectl. Lifecycle Manager {needed} or later reports such a chart as failed after two attempts, and its values can then be corrected here.'
+      oldLcmWait: 'This cluster runs Lifecycle Manager {lcm}, which does not report a chart that refuses its values during an upgrade to a new release: the chart phase then stays in progress while the chart is tried again and again, and the Lifecycle Manager refuses any change of the Release, from this page or with kubectl. Lifecycle Manager {needed} or later reports such a chart as failed once its attempts have failed, and its values can then be corrected here.'
     state:
       pending: Pending
       inProgress: In progress
@@ -663,6 +669,7 @@ elemental3:
       otherLineage: another lineage than the current release
       withdrawn: withdrawn from the release catalog by its administrator
       skippedMinor: its Kubernetes skips a minor version (upgrade to a release with the next minor first)
+      beingApplied: it is being applied to the cluster already
     pickedWithdrawn: '{version} was withdrawn from the release catalog and cannot be started from this page. Reason given: {reason} Choose a release that is offered.'
     currentWithdrawn: 'The release this cluster runs, {version}, was withdrawn from the release catalog. Reason given: {reason} The cluster keeps working and the release stays available; upgrade to a release that is offered.'
     noReason: '(none).'

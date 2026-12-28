@@ -18,7 +18,7 @@
  * started finish by themselves (the Lifecycle Manager in each cluster does the work); clusters that wait, wait.
  */
 import {
-  OfferedRelease, PreflightCheck, ReleaseOption, ReleaseRef, clusterPreflight, manifestRef, nodeFacts,
+  OfferedRelease, PreflightCheck, ReleaseOption, ReleaseRef, appliedVersion, clusterPreflight, manifestRef, nodeFacts,
   offeredReleases, parseManifestRef, preflight, preflightPassed, upgradeFailure, upgradeState
 } from './release';
 import { currentKubernetes, currentLineage, pickedRelease } from './catalog';
@@ -35,6 +35,37 @@ export const PREFLIGHT_HOLD_MS = 10 * 60 * 1000;
 /** A page's lease on the queue runs out after this (a closed tab does not block the others for longer) */
 export const LEASE_MS = 60 * 1000;
 export const FREE_LEASE = 'free 0';
+/** Longest reason kept in a record (the annotation stays small); a longer one loses its middle, not its end (C70) */
+export const DETAIL_MAX = 500;
+
+/**
+ * C70 (L73 observation 5): a reason longer than `max` keeps its beginning (what failed, on which node) and its end (the
+ * Lifecycle Manager's hint what to do, which comes last) and loses the middle, marked by " … ". Cut at spaces where
+ * one is near. The full text stays in the cluster's Release and is shown on the cluster page.
+ */
+export function shortenMiddle(text: string, max = DETAIL_MAX): string {
+  const t = `${ text || '' }`;
+
+  if (t.length <= max) {
+    return t;
+  }
+  const mark = ' … ';
+  const room = Math.max(2, max - mark.length);
+  const headLen = Math.floor(room * 0.4);
+  let head = t.slice(0, headLen);
+  let tail = t.slice(t.length - (room - headLen));
+  const headSpace = head.lastIndexOf(' ');
+  const tailSpace = tail.indexOf(' ');
+
+  if (headSpace > headLen * 0.75) {
+    head = head.slice(0, headSpace);
+  }
+  if (tailSpace > -1 && tailSpace < tail.length * 0.25) {
+    tail = tail.slice(tailSpace + 1);
+  }
+
+  return `${ head.trimEnd() }${ mark }${ tail.trimStart() }`;
+}
 
 export type OnFailure = 'stop' | 'continue';
 /** What the record says. `applied` and `failed` are written once seen, so a later change of the Release does not rewrite them. */
@@ -129,6 +160,26 @@ export interface ClusterReleaseFacts {
   current: ReleaseRef | null;
   /** The lowest Kubernetes version a node runs; '' when not known (the catalog's word on the current release is used then) */
   kubernetes: string;
+  /** C70: the release the cluster's Release names and that is not applied yet (being applied, or failed); not offered again */
+  applying?: ReleaseRef | null;
+}
+
+/** Why a release is not offered for one selected cluster: the cluster page's reasons, and the release being applied to it */
+export type BatchBlocked = Exclude<OfferedRelease['blocked'], ''> | 'beingApplied';
+
+/** C70 (L71): the release a cluster's Release names while the Lifecycle Manager has not applied it; null when none */
+export function applyingRef(release: any): ReleaseRef | null {
+  const version = `${ release?.spec?.version || '' }`;
+
+  if (!version || appliedVersion(release) === version) {
+    return null;
+  }
+
+  return { registry: `${ release?.spec?.registry || '' }`.replace(/^oci:\/\//, '').replace(/\/+$/, ''), version };
+}
+
+function sameRelease(a: ReleaseRef, b: ReleaseRef): boolean {
+  return a.version === b.version && (!a.registry || !b.registry || a.registry === b.registry);
 }
 
 export interface NotForAll {
@@ -137,7 +188,7 @@ export interface NotForAll {
   /** Selected clusters this release is valid for */
   validFor: number;
   /** The selected clusters it is not valid for, each with the reason (lib/release.ts offeredReleases) */
-  excludedBy: { key: string; name: string; blocked: Exclude<OfferedRelease['blocked'], ''> }[];
+  excludedBy: { key: string; name: string; blocked: BatchBlocked }[];
 }
 
 /**
@@ -167,7 +218,7 @@ export function releaseChoices(clusters: ClusterReleaseFacts[], known: ReleaseOp
     const excludedBy: NotForAll['excludedBy'] = [];
 
     perCluster.forEach(({ c, byRef }) => {
-      const blocked = byRef.get(ref)?.blocked;
+      const blocked: BatchBlocked | '' | undefined = byRef.get(ref)?.blocked || (c.applying && sameRelease(c.applying, o) ? 'beingApplied' : '');
 
       if (blocked) {
         excludedBy.push({
@@ -197,7 +248,7 @@ export function releaseChoices(clusters: ClusterReleaseFacts[], known: ReleaseOp
 // ---- Pre-flight of each selected cluster, before the start ----
 
 export interface BatchCheck {
-  key: 'reachable' | 'notInBatch' | 'notRollingOut' | 'canRecord';
+  key: 'reachable' | 'releaseRead' | 'notInBatch' | 'notRollingOut' | 'canRecord';
   passed: boolean | null;
   params: Record<string, any>;
 }
@@ -231,15 +282,24 @@ export interface BatchPreflightFacts {
   rollingOut: string;
   /** false: the user may not patch this Cluster, so its place in the queue cannot be recorded; undefined: not known */
   canRecord?: boolean;
+  /**
+   * C70 (L73 observation 2): false when the cluster's Release could not be read yet. Its checks are then not made: "not
+   * read" is not "no Release" (that would ask for a create, which the webhook refuses when a Release exists).
+   */
+  releaseRead?: boolean;
 }
 
 /** Whether a selected cluster can be put into the batch, and why not. */
 export function batchPreflight(f: BatchPreflightFacts): BatchPreflight {
-  const checks = preflight(f.reachable ? (f.nodes ? nodeFacts(f.nodes) : null) : null, f.release, f.target, f.dryRunError, f.createdVersion, undefined, f.catalogEntry);
+  const unread = f.reachable && f.releaseRead === false;
+  const checks = unread ? [] : preflight(f.reachable ? (f.nodes ? nodeFacts(f.nodes) : null) : null, f.release, f.target, f.dryRunError, f.createdVersion, undefined, f.catalogEntry);
   const batch: BatchCheck[] = [
     {
       key: 'reachable', passed: f.reachable, params: {}
     },
+    ...(unread ? [{
+      key: 'releaseRead' as const, passed: false, params: {}
+    }] : []),
     {
       key: 'notInBatch', passed: !f.otherBatch, params: { batch: f.otherBatch }
     },
@@ -374,7 +434,7 @@ export function planStep(members: MemberView[], now: number): StepPlan {
         key:  m.key,
         raw:  m.raw,
         next: {
-          ...m.record, state: st.phase, endedAt: at, reason: st.reason || undefined, detail: (st.detail || '').slice(0, 500) || undefined
+          ...m.record, state: st.phase, endedAt: at, reason: st.reason || undefined, detail: shortenMiddle(st.detail || '') || undefined
         }
       });
     }
@@ -518,7 +578,7 @@ export async function advance(io: BatchIO): Promise<StepResult> {
         await io.start(key, target, m.release);
         out.started.push(key);
       } catch (e: any) {
-        const error = `${ e?.message || e || '' }`.slice(0, 500);
+        const error = shortenMiddle(`${ e?.message || e || '' }`);
 
         await io.swapRecord(key, recordText(next), {
           ...next, state: 'failed', endedAt: new Date(io.now()).toISOString(), reason: 'writeRefused', detail: error
@@ -627,4 +687,86 @@ export function joinPatch(record: BatchRecord): any {
 /** Merge patch that removes a finished batch's annotations from a member */
 export function clearPatch(): any {
   return { metadata: { annotations: { [BATCH_ANNOTATION]: null, [BATCH_LEASE_ANNOTATION]: null } } };
+}
+
+// ---- C70 (L73 observation 1): the page shows its own writes at once ----
+
+/** A write of this page to a member's Cluster: the batch annotations as the answer of the PATCH had them */
+export interface OwnWrite {
+  /** resourceVersion of the Cluster after the write; '' when the answer did not say */
+  rv: string;
+  at: number;
+  /** The annotations' texts after the write; undefined when the annotation is gone */
+  batch?: string;
+  lease?: string;
+}
+
+/** An own write is shown over a list that has not caught up for at most this long (when versions cannot be compared) */
+export const OWN_WRITE_HOLD_MS = 30 * 1000;
+/** ... and never longer than this */
+export const OWN_WRITE_MAX_MS = 2 * 60 * 1000;
+
+/**
+ * What this page wrote, from the PATCH's answer (the Cluster after the write). When the answer holds no object, the
+ * values the page meant to write (`fallback`) are taken.
+ */
+export function ownWrite(answer: any, fallback: { batch?: string; lease?: string }, now: number): OwnWrite {
+  if (answer?.metadata) {
+    const a = answer.metadata.annotations || {};
+
+    return {
+      rv: `${ answer.metadata.resourceVersion || '' }`, at: now, batch: a[BATCH_ANNOTATION], lease: a[BATCH_LEASE_ANNOTATION]
+    };
+  }
+
+  return {
+    rv: '', at: now, batch: fallback.batch, lease: fallback.lease
+  };
+}
+
+function rvCompare(a: string, b: string): number {
+  if (a.length !== b.length) {
+    return a.length - b.length;
+  }
+
+  return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+/**
+ * Whether the page's own write is newer than the Cluster as a list read it. Rancher's list can answer with the object
+ * as it was before the write for some seconds (L73: 5 to 20 s). Kubernetes' resourceVersions are compared when both
+ * are numbers (etcd revisions); otherwise the own write counts while the listed annotations differ from it, for
+ * OWN_WRITE_HOLD_MS. A write of another page after ours has a higher resourceVersion and wins.
+ */
+export function ownIsNewer(listed: any, own: OwnWrite | undefined, now: number): boolean {
+  if (!own || now - own.at > OWN_WRITE_MAX_MS) {
+    return false;
+  }
+  const rv = `${ listed?.metadata?.resourceVersion || '' }`;
+
+  if (/^\d+$/.test(rv) && /^\d+$/.test(own.rv)) {
+    return rvCompare(own.rv, rv) > 0;
+  }
+  const a = listed?.metadata?.annotations || {};
+
+  if (a[BATCH_ANNOTATION] === own.batch && a[BATCH_LEASE_ANNOTATION] === own.lease) {
+    return false;
+  }
+
+  return now - own.at < OWN_WRITE_HOLD_MS;
+}
+
+/** The listed Cluster with the batch annotations of the own write (a copy; nothing else of the object is changed) */
+export function withOwnWrite(listed: any, own: OwnWrite): any {
+  const annotations = { ...(listed?.metadata?.annotations || {}) };
+
+  [[BATCH_ANNOTATION, own.batch], [BATCH_LEASE_ANNOTATION, own.lease]].forEach(([k, v]) => {
+    if (v === undefined) {
+      delete annotations[k as string];
+    } else {
+      annotations[k as string] = v;
+    }
+  });
+
+  return { ...listed, metadata: { ...(listed?.metadata || {}), annotations } };
 }
