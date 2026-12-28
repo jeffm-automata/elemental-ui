@@ -550,7 +550,18 @@ elemental3:
     blocked:
       noRelease: 'Chart values can be changed here once the cluster has been upgraded through this page: until then the cluster has no Release object, and creating one would start an upgrade that visits every node.'
       neverApplied: 'The first upgrade of this cluster has not finished. Chart values can be changed when it has.'
-      upgradeRunning: 'Not while release {version} is being applied, or after its upgrade has failed. Chart values can be changed when the release is applied.'
+      upgradeRunning: 'Not while release {version} is being applied: the Lifecycle Manager refuses any change of the Release until the upgrade has ended. Chart values can be changed when the release is applied, and corrected here if the upgrade fails because a chart refuses its values.'
+      upgradeFailed: 'The upgrade to release {version} stopped outside the charts (see the Elemental Release section above). New chart values do not correct that: the way on is the one shown there, for example Retry. Chart values can be changed again when the release is applied, and corrected here if an upgrade fails because a chart refuses its values.'
+    correction:
+      title: 'The upgrade to release {version} stopped in the phase {phase}{hasChart, select, yes {, at chart {chart}} other {}}. When the values are the cause (the error says so, for example a value the chart''s schema refuses), correct them{hasChart, select, yes { in the row of {chart}} other {}} below and apply. The upgrade then goes on with the corrected values: the Lifecycle Manager checks the phases that are done again (no node is upgraded or restarted again) and upgrades the charts with the new values.'
+      chartError: 'Why chart {chart} failed (the Lifecycle Manager, with the last error of Helm):'
+      unnamed: 'The Lifecycle Manager names no chart in its message: {message}'
+      apply: Apply and continue the upgrade
+      reviewWhat: 'Apply writes these values for {chart} to the Release of the cluster; release {version} stays the target. The Lifecycle Manager then goes on with the failed upgrade: it upgrades chart {chart} with these values, then the charts after it. No node is upgraded or restarted again.'
+      reviewRemove: 'Apply removes your values for {chart} from the Release of the cluster; release {version} stays the target. The Lifecycle Manager then goes on with the failed upgrade: it upgrades chart {chart} with the values of the release alone, then the charts after it. No node is upgraded or restarted again.'
+      refused: 'The Lifecycle Manager refuses the correction: {error}'
+      oldLcm: 'This cluster runs Lifecycle Manager {lcm}. A correction after an upgrade failed on a chart needs Lifecycle Manager {needed} or later.'
+      oldLcmWait: 'This cluster runs Lifecycle Manager {lcm}, which does not report a chart that refuses its values during an upgrade to a new release: the chart phase then stays in progress while the chart is tried again and again, and the Lifecycle Manager refuses any change of the Release, from this page or with kubectl. Lifecycle Manager {needed} or later reports such a chart as failed after two attempts, and its values can then be corrected here.'
     state:
       pending: Pending
       inProgress: In progress
@@ -862,6 +873,7 @@ elemental3:
     retry: 'Retry'
     retryRequested: 'Retry requested at {time}'
     retryFailed: 'The retry could not be asked for: {error}'
+    noteChart: 'A chart failed; the nodes are not affected by that, and Retry does not help. When its values are the cause, correct them on the Chart values tab below, where the error is shown next to the chart: the upgrade then goes on with the corrected values.'
   imported:
     where: imported
     badge: 'Imported into Rancher (not created by it)'

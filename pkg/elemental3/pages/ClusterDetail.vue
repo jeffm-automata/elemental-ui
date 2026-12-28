@@ -14,7 +14,7 @@ import {
 } from '../lib/status';
 import {
   DEFAULT_ROLLOUT, RELEASE_API, appliedVersion, buildRelease, catchUp, clusterPreflight, manifestRef, nodeFacts, offeredReleases, parseManifestRef, preflight, preflightPassed, releaseProgress,
-  failedAttempts, failedAttemptsNote, trialFallbacks, fitRollout, giveUp, isMissingRight, refusalReason, retryPatch, rolloutOf, rolloutProblems, targetFor, upgradeFailure,
+  failedAttempts, failedAttemptsNote, trialFallbacks, fitRollout, giveUp, isMissingRight, isWebhookRefusal, refusalReason, retryPatch, rolloutOf, rolloutProblems, targetFor, upgradeFailure,
   pickedText, runningByPool, upgradePhases, upgradeReadiness, upgradeState, SUC_CHART_SETTING, SUC_NAME, SUC_NAMESPACE
 } from '../lib/release';
 import { IMAGE_RELEASE_ANNOTATION, NODE_IMAGE_TYPE, errorText, harvesterBase } from '../lib/harvester';
@@ -38,7 +38,8 @@ import {
   SNAPSHOT_DELETE_LABEL, onDemandSnapshots, pemCertificates, s3CaSecret, snapshotDeleteJob, snapshotDeletes, validSnapshotName
 } from '../lib/manage';
 import {
-  HELM_CHARTS_PATH, VALUES_CHECK_DELAY_MS, componentChange, componentConfigPatch, componentRows, componentsOnly, configureBlock, diffLines, parseValues, sameValues, valuesApplyState, valuesText
+  CHART_REPORT_LCM, HELM_CHARTS_PATH, VALUES_CHECK_DELAY_MS, chartFailure, chartWaitWithoutReport, componentChange, componentConfigPatch, componentRows, componentsOnly, configureBlock, diffLines,
+  lcmReportsChartFailure, parseValues, sameValues, valuesApplyState, valuesText
 } from '../lib/components';
 import {
   REBUILD_PHASES, RESTORE_API, RESTORE_PHASES, SNAPSHOT_RECORD_ANNOTATION, confirmed, controlPlaneHealth, durationText, lastUpgradeTime, lostBlock, notPickedUp,
@@ -767,6 +768,29 @@ export default {
     /** Why values cannot be changed now: '' when they can */
     configureBlock() {
       return configureBlock(this.release);
+    },
+
+    /**
+     * C67: the upgrade (or the change of values) failed because of a chart: its values can be corrected on the tab, and the
+     * failure is shown next to that chart. null otherwise (lib/components.ts chartFailure states the rule).
+     */
+    chartFix() {
+      return chartFailure(this.release);
+    },
+
+    /** Chart version of the Lifecycle Manager on the cluster (its HelmChart), '' when not read */
+    lcmChartVersion() {
+      return (this.componentList.find((c) => c.chart === 'elemental-lifecycle-manager') || {}).version || '';
+    },
+
+    /** The Lifecycle Manager from which a chart that refuses its values in an upgrade is reported failed */
+    chartReportLcm() {
+      return CHART_REPORT_LCM;
+    },
+
+    /** An upgrade waits in a chart phase on a Lifecycle Manager that would not report a chart that refuses its values */
+    chartWaitUnreported() {
+      return chartWaitWithoutReport(this.release, this.lcmChartVersion);
     },
 
     /** The last change of chart values: its state and what the Lifecycle Manager says about it */
@@ -2345,6 +2369,16 @@ export default {
       this.valuesChecking = false;
     },
 
+    /**
+     * C67: a correction after a failed upgrade that the cluster refuses, said plainly: the Lifecycle Manager's reason and,
+     * when its version is known to be older than the one that takes such a correction, that version.
+     */
+    correctionRefused(error) {
+      const text = this.t('elemental3.components.correction.refused', { error: refusalReason(error) }, true);
+
+      return lcmReportsChartFailure(this.lcmChartVersion) === 'no' ? `${ text } ${ this.t('elemental3.components.correction.oldLcm', { lcm: this.lcmChartVersion, needed: CHART_REPORT_LCM }, true) }` : text;
+    },
+
     valuesPatch(dryRun) {
       const r = this.release;
       const path = `/apis/${ RELEASE_API.group }/${ RELEASE_API.version }/namespaces/${ r.metadata.namespace }/${ RELEASE_API.resource }/${ r.metadata.name }${ dryRun ? '?dryRun=All' : '' }`;
@@ -2392,7 +2426,7 @@ export default {
         await this.loadWorkload();
         await this.loadComponents();
       } catch (e) {
-        this.actionError = this.t('elemental3.components.applyFailed', { error: errorText(e) }, true);
+        this.actionError = this.chartFix && this.chartFix.upgrade && isWebhookRefusal(errorText(e)) ? this.correctionRefused(errorText(e)) : this.t('elemental3.components.applyFailed', { error: errorText(e) }, true);
       }
       this.busy = '';
     },
@@ -3783,13 +3817,20 @@ export default {
               {{ failure.message }}
             </div>
             <p
+              v-if="chartFix && chartFix.upgrade"
+              class="text-muted e3-small mt-5 mb-5"
+              data-testid="elemental3-upgrade-failure-chart"
+            >
+              {{ t('elemental3.failure.noteChart', {}, true) }}
+            </p>
+            <p
               v-if="lcmTrialFallbacks.length"
               class="text-muted e3-small mt-5 mb-5"
             >
               {{ t('elemental3.failure.noteFallback', {}, true) }}
             </p>
             <p
-              v-else
+              v-else-if="!chartFix || !chartFix.upgrade"
               class="text-muted e3-small mt-5 mb-5"
             >
               {{ t('elemental3.failure.note', {}, true) }}
@@ -5064,8 +5105,32 @@ export default {
               color="info"
               data-testid="elemental3-components-blocked"
               :data-reason="configureBlock"
-              :label="t(`elemental3.components.blocked.${ configureBlock }`, { version: release && release.spec ? release.spec.version : '' })"
+              :label="t(`elemental3.components.blocked.${ configureBlock }`, { version: release && release.spec ? release.spec.version : '' }, true)"
             />
+            <Banner
+              v-if="configureBlock === 'upgradeRunning' && chartWaitUnreported"
+              color="warning"
+              data-testid="elemental3-components-old-lcm"
+              :label="t('elemental3.components.correction.oldLcmWait', { lcm: lcmChartVersion, needed: chartReportLcm }, true)"
+            />
+            <div
+              v-if="!configureBlock && chartFix && chartFix.upgrade"
+              data-testid="elemental3-components-correction"
+              :data-chart="chartFix.chart"
+              :data-phase="chartFix.phase"
+            >
+              <Banner
+                color="warning"
+                :label="t('elemental3.components.correction.title', { version: release.spec.version, phase: t(`elemental3.release.phase.${ chartFix.phase }`, {}, true), chart: chartFix.chart, hasChart: chartFix.chart && componentList.some((c) => c.chart === chartFix.chart) ? 'yes' : 'no' }, true)"
+              />
+              <div
+                v-if="!componentList.some((c) => c.chart === chartFix.chart)"
+                class="text-error e3-small mb-10"
+                data-testid="elemental3-components-correction-unnamed"
+              >
+                {{ t('elemental3.components.correction.unnamed', { message: chartFix.message }, true) }}
+              </div>
+            </div>
             <div
               v-if="componentChange.state !== 'none'"
               class="e3-setting"
@@ -5139,6 +5204,14 @@ export default {
                       >
                         {{ t('elemental3.components.fromSecret', { secret: c.secret }) }}
                       </div>
+                      <div
+                        v-if="chartFix && chartFix.chart === c.chart"
+                        class="text-error e3-small mt-5"
+                        data-testid="elemental3-component-chart-error"
+                      >
+                        <b>{{ t('elemental3.components.correction.chartError', { chart: c.chart }, true) }}</b>
+                        {{ chartFix.message }}
+                      </div>
                     </td>
                     <td class="e3-actions">
                       <button
@@ -5149,7 +5222,7 @@ export default {
                         data-testid="elemental3-component-apply"
                         @click="applyValues"
                       >
-                        {{ t('elemental3.components.apply') }}
+                        {{ t(chartFix && chartFix.upgrade ? 'elemental3.components.correction.apply' : 'elemental3.components.apply') }}
                       </button>
                     </td>
                   </tr>
@@ -5182,7 +5255,12 @@ export default {
                           :data-state="valuesState"
                         >
                           <template v-if="valuesState === 'ready'">
-                            {{ t(typedValues.values ? 'elemental3.components.reviewWhat' : 'elemental3.components.reviewRemove', { chart: c.chart, version: c.version }) }}
+                            <template v-if="chartFix && chartFix.upgrade">
+                              {{ t(typedValues.values ? 'elemental3.components.correction.reviewWhat' : 'elemental3.components.correction.reviewRemove', { chart: c.chart, version: release.spec.version }, true) }}
+                            </template>
+                            <template v-else>
+                              {{ t(typedValues.values ? 'elemental3.components.reviewWhat' : 'elemental3.components.reviewRemove', { chart: c.chart, version: c.version }) }}
+                            </template>
                           </template>
                           <template v-else>
                             {{ t(`elemental3.components.check.${ valuesState }`) }}
@@ -5193,7 +5271,7 @@ export default {
                         v-if="valuesState === 'refused'"
                         color="error"
                         data-testid="elemental3-component-refused"
-                        :label="t('elemental3.components.refused', { error: valuesDryRun }, true)"
+                        :label="chartFix && chartFix.upgrade ? correctionRefused(valuesDryRun) : t('elemental3.components.refused', { error: valuesDryRun }, true)"
                       />
                       <Banner
                         v-if="c.lifecycleManager"

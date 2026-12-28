@@ -715,7 +715,5 @@ describe('texts and version', () => {
     expect(lookup('elemental3.batch.limitNote')).toMatch(/only while/);
   });
 
-  it('is 0.7.25', () => {
-    expect(JSON.parse(read('package.json')).version).toBe('0.7.25');
-  });
+  // The version check moved to c67-chart-correction.test.ts (0.7.26).
 });

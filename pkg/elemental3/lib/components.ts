@@ -260,13 +260,117 @@ export function componentsOnly(release: any): boolean {
   return !!release && observed(release) && cond(release, 'OSUpgraded')?.reason === VERSION_APPLIED;
 }
 
-export type ConfigureBlock = '' | 'noRelease' | 'neverApplied' | 'upgradeRunning';
+export type ConfigureBlock = '' | 'noRelease' | 'neverApplied' | 'upgradeRunning' | 'upgradeFailed';
+
+/** The phases that upgrade the charts of the release: on the page "Applications needed first" and "Applications" */
+export const APPLICATION_PHASES = ['PriorityHelmChartsUpgraded', 'HelmChartsUpgraded'];
+/** The other conditions an upgrade can fail in: a change of chart values does not correct any of them */
+const NOT_A_CHART = ['PreflightPassed', 'ManifestResolved', 'LCMUpgraded', 'OSUpgraded', 'KubernetesUpgraded'];
+
+/**
+ * The chart a failure message of the Lifecycle Manager's chart phase names, '' when it names none. Its helm
+ * reconciler writes "Chart <name> upgrade failed[: detail]" (the usual case: the job of the chart failed twice),
+ * "Failed to upgrade chart \"<name>\"[: detail]" (strict mode) and "Failed to reconcile chart <name>: <error>".
+ */
+export function failedChartName(message: string): string {
+  const t = `${ message || '' }`;
+  const m = /^Chart (\S+) upgrade failed(?::|$)/.exec(t) || /^Failed to upgrade chart "([^"]+)"/.exec(t) || /^Failed to reconcile chart (\S+?):/.exec(t);
+
+  return m ? m[1] : '';
+}
+
+export interface ChartFailure {
+  /** The condition that failed: PriorityHelmChartsUpgraded or HelmChartsUpgraded */
+  phase: string;
+  /** The chart the message names, '' when it names none */
+  chart: string;
+  /** The Lifecycle Manager's message, with the last error Helm printed */
+  message: string;
+  /** In an upgrade to a new version (spec.version is not the applied one); false for a change of values alone */
+  upgrade: boolean;
+}
+
+/**
+ * An upgrade (or a change of values) that failed because of a chart, so that correcting the chart's values in the
+ * Release is the way on (C67; the Lifecycle Manager's docs/monitor-and-troubleshoot.md). That is when all of this holds:
+ *  - the Lifecycle Manager has seen the current spec (observedGeneration);
+ *  - its Applied condition has the reason Failed. Its admission webhook takes a change of the Release only when
+ *    Applied is absent, True or Failed (validateNoUpgradeInProgress); while the upgrade is in progress it refuses;
+ *  - a chart phase (PriorityHelmChartsUpgraded or HelmChartsUpgraded) has the reason Failed;
+ *  - no other phase failed (pre-flight checks, manifest, Lifecycle Manager, OS, Kubernetes). After a failure there
+ *    the webhook would take a change as well, but new values correct nothing: a node needs the retry, or the
+ *    cause is not a chart's values.
+ * In an upgrade to a new version a Lifecycle Manager before 0.3.1-e3p.36 never gets here: it keeps the chart phase in
+ * progress while the chart's job is retried (see chartWaitWithoutReport).
+ */
+export function chartFailure(release: any): ChartFailure | null {
+  if (!release || !observed(release) || cond(release, 'Applied')?.reason !== 'Failed') {
+    return null;
+  }
+  if (NOT_A_CHART.some((t) => cond(release, t)?.reason === 'Failed')) {
+    return null;
+  }
+  const failed = APPLICATION_PHASES.map((t) => cond(release, t)).find((c) => c?.reason === 'Failed');
+
+  if (!failed) {
+    return null;
+  }
+  const message = `${ failed.message || '' }`;
+
+  return {
+    phase: `${ failed.type }`, chart: failedChartName(message), message, upgrade: !!release.spec?.version && release.status?.version !== release.spec.version
+  };
+}
+
+/** The carried Lifecycle Manager from which a chart that refuses its values in an upgrade is reported failed (L68 F3) */
+export const CHART_REPORT_LCM = '0.3.1-e3p.36';
+
+/**
+ * Whether a Lifecycle Manager of this chart version reports a chart that refuses its values in an upgrade to a new
+ * version as failed (after two failed attempts of the chart's job), so that the Release can be corrected: 'yes' from
+ * 0.3.1-e3p.36 of the carried build on, 'no' before it and for upstream 0.3.1 and older, 'unknown' for anything else
+ * (another line of versions, or no version read).
+ */
+export function lcmReportsChartFailure(version: string): 'yes' | 'no' | 'unknown' {
+  const v = `${ version || '' }`.trim().replace(/^v/, '');
+  const carried = /^0\.3\.1-e3p\.(\d+)$/.exec(v);
+
+  if (carried) {
+    return Number(carried[1]) >= 36 ? 'yes' : 'no';
+  }
+
+  return /^0\.(?:[0-2]\.\d+|3\.[01])(?:-.*)?$/.test(v) ? 'no' : 'unknown';
+}
+
+/**
+ * True when an upgrade to a new version is in a chart phase that is in progress, on a Lifecycle Manager that does
+ * not report a chart that refuses its values (before 0.3.1-e3p.36). If a chart refuses its values there, the phase
+ * stays in progress while the job is retried, and the webhook refuses every change of the Release meanwhile: the
+ * page says so instead of only "being applied".
+ */
+export function chartWaitWithoutReport(release: any, lcmVersion: string): boolean {
+  if (!release || !observed(release) || !release.status?.version || release.status.version === release.spec?.version) {
+    return false;
+  }
+  if (cond(release, 'Applied')?.reason === 'Failed' || lcmReportsChartFailure(lcmVersion) !== 'no') {
+    return false;
+  }
+
+  return APPLICATION_PHASES.some((t) => cond(release, t)?.reason === 'InProgress');
+}
+
+function failedState(release: any): boolean {
+  return cond(release, 'Applied')?.reason === 'Failed' || (release?.status?.conditions || []).some((c: any) => c?.status !== 'True' && c?.reason === 'Failed');
+}
 
 /**
  * Whether values can be changed now. They can when the cluster has a Release whose version is applied and
  * nothing is being applied: after an upgrade, after a change of values, and after a change of values that
- * failed (to correct it). Not without a Release: creating one would start an upgrade to the release the
- * cluster already runs, and that visits every node.
+ * failed (to correct it). They can also when an upgrade to a new version failed because of a chart
+ * (chartFailure): then the correction is how the upgrade goes on. Not without a Release: creating one would
+ * start an upgrade to the release the cluster already runs, and that visits every node. Not while anything is
+ * being applied (the Lifecycle Manager refuses), and not after an upgrade failed elsewhere ('upgradeFailed': the
+ * retry, or what the failure says, is the remedy there; new values change nothing about it).
  */
 export function configureBlock(release: any): ConfigureBlock {
   if (!release) {
@@ -274,7 +378,14 @@ export function configureBlock(release: any): ConfigureBlock {
   }
   if (!release.status?.version || release.status.version !== release.spec?.version) {
     // An upgrade to another version is under way or has failed, or no version was ever applied
-    return release.status?.version ? 'upgradeRunning' : 'neverApplied';
+    if (chartFailure(release)) {
+      return '';
+    }
+    if (!release.status?.version) {
+      return 'neverApplied';
+    }
+
+    return observed(release) && failedState(release) ? 'upgradeFailed' : 'upgradeRunning';
   }
   if (!observed(release)) {
     return 'upgradeRunning';
