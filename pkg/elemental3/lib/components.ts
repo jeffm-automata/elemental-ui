@@ -322,6 +322,24 @@ export function chartFailure(release: any): ChartFailure | null {
   };
 }
 
+/** The carried Lifecycle Manager from which the Release has the time limit of the Kubernetes phase (C71, C72) */
+export const NODE_TIMEOUT_LCM = '0.3.1-e3p.39';
+
+/**
+ * C72: whether a Lifecycle Manager of this chart version knows the Release field kubernetesNodeTimeout: 'yes' from
+ * 0.3.1-e3p.39 of the carried build on, 'no' before it and for upstream 0.3.1 and older, 'unknown' otherwise.
+ */
+export function lcmHasNodeTimeout(version: string): 'yes' | 'no' | 'unknown' {
+  const v = `${ version || '' }`.trim().replace(/^v/, '');
+  const carried = /^0\.3\.1-e3p\.(\d+)$/.exec(v);
+
+  if (carried) {
+    return Number(carried[1]) >= 39 ? 'yes' : 'no';
+  }
+
+  return /^0\.(?:[0-2]\.\d+|3\.[01])(?:-.*)?$/.test(v) ? 'no' : 'unknown';
+}
+
 /** The carried Lifecycle Manager from which a chart that refuses its values in an upgrade is reported failed (L68 F3) */
 export const CHART_REPORT_LCM = '0.3.1-e3p.36';
 

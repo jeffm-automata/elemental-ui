@@ -145,6 +145,7 @@ elemental3:
     start: 'Start the upgrade of {count, plural, =1 {1 cluster} other {# clusters}}'
     cancel: Cancel
     stop: Stop the batch
+    stopping: Stopping…
     clear: Clear this batch from the list
     summary: 'Batch {id}: upgrade to {version}, {limit} at a time, when a cluster fails: {onFailure}. {applied} applied, {upgrading} upgrading, {queued} waiting, {failed} failed, {stopped} not started (of {total}; {visible} visible to you).'
     stoppedByUser: 'The batch was stopped: clusters that had not started were not started.'
@@ -162,9 +163,14 @@ elemental3:
       applied: '{version} applied'
       failed: 'Upgrade to {version} failed'
       stopped: 'Not started'
+      stopping: 'Stopping… (was waiting to upgrade to {version})'
+    later:
+      running: '(The upgrade to {version} has gone on since.)'
+      applied: '({version} was applied since.)'
     reason:
       notWritten: 'the Release does not name the target two minutes after the start (it names {detail}): the page that started it was closed before the write, or the Release was changed since'
       upgradeFailed: '{detail}'
+      kubernetesNodeTimeout: 'a node kept the Kubernetes phase waiting longer than its time limit. "Try again" is on the cluster page, and the upgrade goes on by itself when the node is back. {detail}'
       preflightHeld: 'the checks of the Lifecycle Manager held it for more than 10 minutes: {detail}'
       writeRefused: 'the cluster refused the Release: {detail}'
       busy: 'another upgrade (to {detail}) was started on this cluster while it waited'
@@ -862,6 +868,8 @@ elemental3:
     drainEveryNode: 'Also the only node of a role (the only control plane node, the only worker)'
     drainTimeout: 'Drain timeout (minutes)'
     drainTimeoutMinutes: 'Drain timeout (minutes)'
+    kubernetesNodeTimeoutMinutes: 'Time limit per node in the Kubernetes phase (minutes, 0 = none)'
+    nodeTimeoutNote: 'When a node keeps the Kubernetes (RKE2) phase waiting longer than this (not ready, cordoned or not on the release), the upgrade is reported failed with the node named, and "Try again" is offered; nothing is done to the node. Empty leaves the Release as it is. 15 is suggested; less than 10 can fail a slow but healthy control plane node. Offered because the cluster runs Lifecycle Manager {lcm} or later.'
     note: 'These options belong to the Release that "Upgrade" writes. A node that is not drained is cordoned only: its pods are stopped by the reboot, except the Rancher cluster agent, which is moved to another node first. With one node in a role the Lifecycle Manager does not drain that role unless "Also the only node of a role" is ticked; the other nodes then need room for its pods. Control plane concurrency and the drain timeout need Lifecycle Manager 0.3.1-e3p.9 or later in the target release, draining the only node of a role 0.3.1-e3p.21 or later.'
     lowered:
       workerConcurrency: 'The last upgrade ran {from} worker nodes at the same time; the cluster has {to, plural, =1 {1 worker node} other {# worker nodes}} now, so {to} is used.'
@@ -871,6 +879,7 @@ elemental3:
       quorum: '{field}: with {count} control plane nodes at most {max} can be away at once, or etcd loses its quorum'
       moreThanWorkers: '{field}: the cluster has only {count, plural, =1 {1 worker node} other {# worker nodes}}'
       range: '{field}: {min} to {max} minutes'
+      rangeOrOff: '{field}: 0 (no limit) or {min} to {max} minutes'
   failure:
     failed: 'The upgrade failed in: {phases}.{hasNodes, select, yes { Upgrade job failed on: {nodes}.} other {}}'
     retrying: 'A node upgrade failed and the Lifecycle Manager is trying again by itself ({phases}).{hasNodes, select, yes { Node: {nodes}.} other {}} Nothing needs to be done.'
@@ -880,6 +889,9 @@ elemental3:
     retry: 'Retry'
     retryRequested: 'Retry requested at {time}'
     retryFailed: 'The retry could not be asked for: {error}'
+    nodeTimeout: 'The upgrade stopped in the Kubernetes (RKE2) phase: it waited longer than its time limit of {limit} for {count, plural, =1 {node} other {nodes}} {nodes}. Nothing else is upgraded meanwhile, and the {count, plural, =1 {node is} other {nodes are}} left as {count, plural, =1 {it is} other {they are}}.'
+    nodeTimeoutNote: 'The upgrade goes on by itself, without a click, as soon as the {count, plural, =1 {node is} other {nodes are}} back (ready, schedulable and on the release) or removed from the cluster: repair it first, for example start its RKE2 service. "Try again" gives the {count, plural, =1 {node} other {nodes}} the full limit of {limit} once more: the Lifecycle Manager waits again from now and reports the failure again if the node is still not back after that time. The retry itself restarts, cordons, drains or upgrades no node, and changes no version.'
+    nodeTimeoutRetry: 'Try again'
     noteChart: 'A chart failed; the nodes are not affected by that, and Retry does not help. When its values are the cause, correct them on the Chart values tab below, where the error is shown next to the chart: the upgrade then goes on with the corrected values.'
   imported:
     where: imported

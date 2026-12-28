@@ -39,7 +39,7 @@ import {
 } from '../lib/manage';
 import {
   CHART_REPORT_LCM, HELM_CHARTS_PATH, VALUES_CHECK_DELAY_MS, chartFailure, chartWaitWithoutReport, componentChange, componentConfigPatch, componentRows, componentsOnly, configureBlock, diffLines,
-  lcmReportsChartFailure, parseValues, sameValues, valuesApplyState, valuesText
+  NODE_TIMEOUT_LCM, lcmHasNodeTimeout, lcmReportsChartFailure, parseValues, sameValues, valuesApplyState, valuesText
 } from '../lib/components';
 import {
   REBUILD_PHASES, RESTORE_API, RESTORE_PHASES, SNAPSHOT_RECORD_ANNOTATION, confirmed, controlPlaneHealth, durationText, lastUpgradeTime, lostBlock, notPickedUp,
@@ -781,6 +781,18 @@ export default {
     /** Chart version of the Lifecycle Manager on the cluster (its HelmChart), '' when not read */
     lcmChartVersion() {
       return (this.componentList.find((c) => c.chart === 'elemental-lifecycle-manager') || {}).version || '';
+    },
+
+    /**
+     * C72: the upgrade options offer the time limit of the Kubernetes phase only when the cluster's Lifecycle Manager
+     * (its webhook checks the Release that "Upgrade" writes) is known to have the field (0.3.1-e3p.39 or later)
+     */
+    lcmNodeTimeout() {
+      return lcmHasNodeTimeout(this.lcmChartVersion) === 'yes';
+    },
+
+    nodeTimeoutLcm() {
+      return NODE_TIMEOUT_LCM;
     },
 
     /** The Lifecycle Manager from which a chart that refuses its values in an upgrade is reported failed */
@@ -2649,6 +2661,8 @@ export default {
     /**
      * Retry after the Lifecycle Manager gave up (J-UPGRADE-06): one annotation on the Release. No version
      * changes and no new upgrade starts; the Lifecycle Manager starts its three retries of the failed node again.
+     * The same write tries a node again after a trial fallback (C58), and gives a node that kept the Kubernetes phase
+     * waiting longer than its limit the full limit again (C72; Lifecycle Manager 0.3.1-e3p.39, C71).
      */
     async retryUpgrade() {
       if (this.busy || !this.release) {
@@ -3592,6 +3606,26 @@ export default {
                 data-testid="elemental3-rollout-drain-timeout"
               >
             </label>
+            <label
+              v-if="lcmNodeTimeout"
+              data-testid="elemental3-rollout-node-timeout-label"
+            >{{ t('elemental3.rollout.kubernetesNodeTimeoutMinutes') }}
+              <input
+                v-model.number="rollout.kubernetesNodeTimeoutMinutes"
+                type="number"
+                min="0"
+                max="1440"
+                class="e3-number"
+                data-testid="elemental3-rollout-node-timeout"
+              >
+            </label>
+            <p
+              v-if="lcmNodeTimeout"
+              class="text-muted e3-small mb-0"
+              data-testid="elemental3-rollout-node-timeout-note"
+            >
+              {{ t('elemental3.rollout.nodeTimeoutNote', { lcm: nodeTimeoutLcm }, true) }}
+            </p>
             <p class="text-muted e3-small mb-0">
               {{ t('elemental3.rollout.note', {}, true) }}
             </p>
@@ -3805,8 +3839,16 @@ export default {
             data-testid="elemental3-upgrade-failure"
             :data-gave-up="`${ failure.gaveUp }`"
             :data-retrying="`${ failure.retrying }`"
+            :data-node-timeout="`${ !!failure.nodeTimeout }`"
           >
             <Banner
+              v-if="failure.nodeTimeout"
+              color="error"
+              data-testid="elemental3-upgrade-node-timeout"
+              :label="t('elemental3.failure.nodeTimeout', { limit: failure.nodeTimeout.limit || '?', nodes: failure.nodeTimeout.nodes.join(', ') || '?', count: failure.nodeTimeout.nodes.length }, true)"
+            />
+            <Banner
+              v-else
               :color="failure.gaveUp ? 'error' : 'warning'"
               :label="t(failure.gaveUp ? 'elemental3.failure.gaveUp' : (failure.retrying ? 'elemental3.failure.retrying' : 'elemental3.failure.failed'), { phases: failure.phases.map((p) => t(`elemental3.release.phase.${ p }`, {}, true)).join(', '), nodes: failure.nodes.join(', '), hasNodes: failure.nodes.length ? 'yes' : 'no' }, true)"
             />
@@ -3830,11 +3872,29 @@ export default {
               {{ t('elemental3.failure.noteFallback', {}, true) }}
             </p>
             <p
-              v-else-if="!chartFix || !chartFix.upgrade"
+              v-else-if="!failure.nodeTimeout && (!chartFix || !chartFix.upgrade)"
               class="text-muted e3-small mt-5 mb-5"
             >
               {{ t('elemental3.failure.note', {}, true) }}
             </p>
+            <div
+              v-if="failure.nodeTimeout"
+              class="mt-5"
+              data-testid="elemental3-upgrade-node-timeout-retry-box"
+            >
+              <p class="e3-small mb-5">
+                {{ t('elemental3.failure.nodeTimeoutNote', { limit: failure.nodeTimeout.limit || '?', count: failure.nodeTimeout.nodes.length }, true) }}
+              </p>
+              <button
+                type="button"
+                class="btn btn-sm role-primary"
+                :disabled="!!busy"
+                data-testid="elemental3-upgrade-node-timeout-retry"
+                @click="retryUpgrade"
+              >
+                {{ t('elemental3.failure.nodeTimeoutRetry') }}
+              </button>
+            </div>
             <button
               v-if="failure.gaveUp"
               type="button"

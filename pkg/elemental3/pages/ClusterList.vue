@@ -22,8 +22,8 @@ import { rolloutRunning } from '../lib/restore';
 import { releaseWrite } from '../lib/upgrade';
 import {
   BATCH_ANNOTATION, BATCH_LEASE_ANNOTATION, DEFAULT_CONCURRENCY, FREE_LEASE, advance, annotationSwap, applyingRef, batchPreflight, catalogEntryFor,
-  clearPatch, isActive, joinPatch, memberStatus, newBatch, newBatchId, ownIsNewer, ownWrite, parseRecord, recordText, releaseChoices, stopBatch,
-  summaries, withOwnWrite
+  clearPatch, isActive, joinPatch, laterState, memberStatus, newBatch, newBatchId, ownIsNewer, ownWrite, parseRecord, recordText, releaseChoices,
+  shownPhase, stopBatch, summaries, withOwnWrite
 } from '../lib/batch';
 
 const MGMT_API = '/k8s/clusters/local';
@@ -99,6 +99,8 @@ export default {
       batchReading: false,
       // C70 (L73 obs. 1): this page's last write to each Cluster ("namespace/name"), shown until the list has caught up
       own:          {},
+      // C72 (L75 obs. 2): batches whose Stop is being written ("id": true); their waiting members show "Stopping…" at once
+      stopping:     {},
       // Who this page is for the lease on a batch's queue (lib/batch.ts)
       owner:        `page-${ Math.random().toString(36).slice(2, 10) }`,
     };
@@ -650,8 +652,9 @@ export default {
       return {
         owner: this.owner,
         now:   () => Date.now(),
-        read:  async() => {
+        read:  async(opts = {}) => {
           const members = this.rows.filter((r) => r.batch?.id === id);
+          const withReleases = opts.releases !== false;
           const out = await Promise.all(members.map(async(r) => {
             let c;
 
@@ -668,7 +671,7 @@ export default {
             }
             let release;
 
-            if (r.rancher && r.rancherReady) {
+            if (withReleases && r.rancher && r.rancherReady) {
               try {
                 release = await this.readRelease(r);
               } catch (e) {
@@ -727,12 +730,26 @@ export default {
       this.batchMoving = false;
     },
 
+    /**
+     * C72 (L75 obs. 2): the waiting members show "Stopping…" from the click until the stop is written or has failed.
+     * Each member that is written shows "Not started" at once (remember, C70). When Stop fails, the flag goes and the
+     * row shows what was read before, with the error above the list.
+     */
     async stop(id) {
+      if (this.stopping[id]) {
+        return;
+      }
+      this.stopping = { ...this.stopping, [id]: true };
+      this.batchError = '';
       try {
         await stopBatch(this.batchIO(id));
       } catch (e) {
         this.batchError = this.t('elemental3.batch.stepFailed', { error: errorText(e) });
       }
+      const rest = { ...this.stopping };
+
+      delete rest[id];
+      this.stopping = rest;
       await this.load();
     },
 
@@ -758,10 +775,15 @@ export default {
       const st = memberStatus({
         key: r.key, record: r.batch, raw: r.batchRaw, release: this.releases[r.key]
       }, Date.now());
-      const phase = this.t(`elemental3.batch.phase.${ st.phase }`, { version: parseManifestRef(r.batch.target)?.version || '' });
+      const version = parseManifestRef(r.batch.target)?.version || '';
+      const phase = this.t(`elemental3.batch.phase.${ shownPhase(st, !!this.stopping[r.batch.id]) }`, { version });
       const reason = st.reason && st.reason !== 'preflight' ? this.t(`elemental3.batch.reason.${ st.reason }`, { detail: st.detail }) : (st.detail || '');
+      const later = laterState({
+        key: r.key, record: r.batch, raw: r.batchRaw, release: this.releases[r.key]
+      });
+      const text = reason ? `${ phase }: ${ reason }` : phase;
 
-      return reason ? `${ phase }: ${ reason }` : phase;
+      return later ? `${ text } ${ this.t(`elemental3.batch.later.${ later }`, { version }) }` : text;
     },
 
     summaryText(s) {
@@ -868,9 +890,10 @@ export default {
         type="button"
         class="btn role-secondary btn-sm"
         :data-testid="`elemental3-batch-stop-${ b.id }`"
+        :disabled="!!stopping[b.id]"
         @click="stop(b.id)"
       >
-        {{ t('elemental3.batch.stop') }}
+        {{ t(stopping[b.id] ? 'elemental3.batch.stopping' : 'elemental3.batch.stop') }}
       </button>
       <button
         v-else

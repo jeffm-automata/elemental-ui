@@ -436,11 +436,38 @@ export interface Rollout {
   drainEveryNode?: boolean;
   /** Minutes a node is given to evict its workloads */
   drainTimeoutMinutes: number;
+  /**
+   * C72: time limit in minutes of the Kubernetes phase per node (Release field kubernetesNodeTimeout, Lifecycle Manager
+   * 0.3.1-e3p.39 and later, C71); 0 = no limit. Left out (undefined, or '' from an emptied input) when not stated: the
+   * field of the Release is then not touched, so a Lifecycle Manager without the field never gets it.
+   */
+  kubernetesNodeTimeoutMinutes?: number | '';
 }
 
 export const DEFAULT_ROLLOUT: Rollout = {
   workerConcurrency: 1, controlPlaneConcurrency: 1, drain: true, drainTimeoutMinutes: 15
 };
+
+/** Limits of the Kubernetes phase's time limit per node the Lifecycle Manager's webhook accepts (C71): 0 (none), or 1 min to 24 h. */
+export const NODE_TIMEOUT_MINUTES = { min: 1, max: 1440 };
+
+/** Whole minutes of a Go duration ("15m0s", "1h0m0s", "20m", "0s"); undefined when it is not a whole number of minutes. */
+export function durationMinutes(text: any): number | undefined {
+  const t = `${ text ?? '' }`.trim();
+  const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(t);
+
+  if (!t || !m) {
+    return undefined;
+  }
+  const seconds = Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0);
+
+  return seconds % 60 === 0 ? seconds / 60 : undefined;
+}
+
+/** Whether the time limit of the Kubernetes phase is stated in the options (not left to the Release as it is) */
+function nodeTimeoutStated(r: Rollout): boolean {
+  return r.kubernetesNodeTimeoutMinutes !== undefined && r.kubernetesNodeTimeoutMinutes !== null && `${ r.kubernetesNodeTimeoutMinutes }`.trim() !== '';
+}
 
 /** Limits of the drain timeout the Lifecycle Manager's webhook accepts: one minute to six hours. */
 export const DRAIN_TIMEOUT_MINUTES = { min: 1, max: 360 };
@@ -452,7 +479,7 @@ export function maxControlPlaneConcurrency(controlPlaneNodes: number): number {
 
 export interface RolloutProblem {
   field: keyof Rollout;
-  code: 'notANumber' | 'quorum' | 'moreThanWorkers' | 'range';
+  code: 'notANumber' | 'quorum' | 'moreThanWorkers' | 'range' | 'rangeOrOff';
   params: Record<string, any>;
 }
 
@@ -488,6 +515,15 @@ export function rolloutProblems(r: Rollout, controlPlaneNodes: number, workerNod
       field: 'drainTimeoutMinutes', code: 'range', params: { ...DRAIN_TIMEOUT_MINUTES }
     });
   }
+  if (nodeTimeoutStated(r)) {
+    const n = Number(r.kubernetesNodeTimeoutMinutes);
+
+    if (!Number.isInteger(n) || (n !== 0 && (n < NODE_TIMEOUT_MINUTES.min || n > NODE_TIMEOUT_MINUTES.max))) {
+      out.push({
+        field: 'kubernetesNodeTimeoutMinutes', code: 'rangeOrOff', params: { ...NODE_TIMEOUT_MINUTES }
+      });
+    }
+  }
 
   return out;
 }
@@ -496,6 +532,7 @@ export function rolloutProblems(r: Rollout, controlPlaneNodes: number, workerNod
 export function rolloutOf(release: any): Rollout {
   const spec = release?.spec || {};
   const minutes = /^(\d+)m$/.exec(`${ spec.drainTimeout || '' }`) || /^(\d+)m0s$/.exec(`${ spec.drainTimeout || '' }`);
+  const nodeTimeout = durationMinutes(spec.kubernetesNodeTimeout);
 
   return {
     workerConcurrency:       Number(spec.workerConcurrency) >= 1 ? Number(spec.workerConcurrency) : DEFAULT_ROLLOUT.workerConcurrency,
@@ -503,6 +540,7 @@ export function rolloutOf(release: any): Rollout {
     drain:                   spec.disableDrain !== true,
     drainTimeoutMinutes:     minutes ? Number(minutes[1]) : DEFAULT_ROLLOUT.drainTimeoutMinutes,
     ...(spec.drainEveryNode === true && spec.disableDrain !== true ? { drainEveryNode: true } : {}),
+    ...(nodeTimeout !== undefined ? { kubernetesNodeTimeoutMinutes: nodeTimeout } : {}),
   };
 }
 
@@ -605,6 +643,10 @@ export function rolloutSpec(r: Rollout, existing?: any): Record<string, any> {
   // Only with drain on: the webhook refuses drainEveryNode together with disableDrain
   put('drainEveryNode', true, !(r.drain && r.drainEveryNode));
   put('drainTimeout', `${ Number(r.drainTimeoutMinutes) }m`, Number(r.drainTimeoutMinutes) === DEFAULT_ROLLOUT.drainTimeoutMinutes);
+  // C72: only when stated; 0 (no limit) is the default and removes the field, as the Lifecycle Manager reads both alike
+  if (nodeTimeoutStated(r)) {
+    put('kubernetesNodeTimeout', `${ Number(r.kubernetesNodeTimeoutMinutes) }m`, Number(r.kubernetesNodeTimeoutMinutes) === 0);
+  }
 
   return out;
 }
@@ -697,6 +739,64 @@ export interface UpgradeFailure {
   gaveUp: boolean;
   /** A retry was asked for (value of the annotation), '' when not */
   retryRequested: string;
+  /**
+   * C72: the Kubernetes phase failed because a node kept it waiting longer than the Release's time limit
+   * (spec.kubernetesNodeTimeout, Lifecycle Manager 0.3.1-e3p.39, C71); null for every other failure and with an
+   * older Lifecycle Manager, which never reports this.
+   */
+  nodeTimeout: NodeTimeout | null;
+}
+
+/** The Kubernetes phase waited longer than its limit for these nodes (from the Lifecycle Manager's message) */
+export interface NodeTimeout {
+  /** The limit as the Lifecycle Manager writes it (Go duration, e.g. "15m0s"); '' when the text did not say */
+  limit: string;
+  /** The nodes it waited for, by name */
+  nodes: string[];
+}
+
+/** The mark of the Lifecycle Manager's message for a node that kept the Kubernetes phase waiting too long (C71) */
+export const NODE_TIMEOUT_MARK = '(kubernetesNodeTimeout)';
+
+/**
+ * C72: reads the C71 message of a Kubernetes phase that failed at its time limit:
+ * "The Kubernetes phase waited longer than its limit of 10m0s (kubernetesNodeTimeout) for: w1 (not ready; waited for
+ * since ...); w2 (...). Nothing else is upgraded ...". null when the message is not of that kind.
+ */
+export function nodeTimeoutOf(message: string): NodeTimeout | null {
+  const text = `${ message || '' }`;
+
+  if (!text.includes(NODE_TIMEOUT_MARK)) {
+    return null;
+  }
+  const limit = /limit of (\S+) \(kubernetesNodeTimeout\)/.exec(text)?.[1] || '';
+  const list = /\(kubernetesNodeTimeout\) for: (.*?)\. Nothing else is upgraded/.exec(text)?.[1] || '';
+  const nodes: string[] = [];
+  let depth = 0;
+  let current = '';
+
+  // "name (why; since ...); name (...)": split at "; " outside the brackets
+  for (let i = 0; i < list.length; i++) {
+    const ch = list[i];
+
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+    }
+    if (ch === ';' && depth === 0) {
+      nodes.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  nodes.push(current);
+
+  return {
+    limit,
+    nodes: nodes.map((n) => n.trim().split(' (')[0].trim()).filter((n) => !!n),
+  };
 }
 
 /**
@@ -706,7 +806,7 @@ export interface UpgradeFailure {
  */
 export function upgradeFailure(release: any): UpgradeFailure {
   const none: UpgradeFailure = {
-    failed: false, phases: [], message: '', nodes: [], retrying: false, gaveUp: false, retryRequested: ''
+    failed: false, phases: [], message: '', nodes: [], retrying: false, gaveUp: false, retryRequested: '', nodeTimeout: null
   };
 
   if (!release || !isObserved(release)) {
@@ -724,6 +824,7 @@ export function upgradeFailure(release: any): UpgradeFailure {
   }
   const first = failedConds[0] || all.find((c) => /Retry \d+ of \d+|Retries started again/.test(`${ c.message || '' }`));
   const nodes = release?.status?.progress?.failedNodes;
+  const k8s = failedConds.find((c) => c.type === 'KubernetesUpgraded');
 
   return {
     failed:         failedConds.length > 0,
@@ -733,6 +834,7 @@ export function upgradeFailure(release: any): UpgradeFailure {
     retrying:       retrying && !gaveUp,
     gaveUp,
     retryRequested: `${ release?.metadata?.annotations?.[RETRY_ANNOTATION] || '' }`,
+    nodeTimeout:    k8s ? nodeTimeoutOf(`${ k8s.message || '' }`) : null,
   };
 }
 

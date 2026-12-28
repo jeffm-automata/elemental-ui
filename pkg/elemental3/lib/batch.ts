@@ -403,7 +403,9 @@ export function memberStatus(m: MemberView, now: number): MemberStatus {
     return s('retrying', true, '', failure.message);
   }
   if (state === 'failed') {
-    return s('failed', false, 'upgradeFailed', failure.message);
+    // C72: a node kept the Kubernetes phase waiting longer than its limit (Lifecycle Manager 0.3.1-e3p.39); the cluster
+    // page offers "Try again", and the upgrade goes on by itself when the node is back
+    return s('failed', false, failure.nodeTimeout ? 'kubernetesNodeTimeout' : 'upgradeFailed', failure.message);
   }
   const pf = clusterPreflight(m.release);
 
@@ -463,6 +465,43 @@ export function planStep(members: MemberView[], now: number): StepPlan {
   return { persist, start: queued.slice(0, slots).map((m) => m.key) };
 }
 
+/** Reasons of a recorded failure of the upgrade itself (the Lifecycle Manager reported it), as opposed to the queue's */
+const UPGRADE_FAILURE_REASONS = ['upgradeFailed', 'kubernetesNodeTimeout'];
+
+/**
+ * C72: what became of a member recorded as failed by its upgrade, from its Release as read now. The record stays (it is
+ * the batch's history, and the queue went on or stopped because of it), but the cell says when the upgrade has gone on
+ * since: after "Try again" on the cluster page, or by itself after a Kubernetes time limit when the node came back.
+ * '' when nothing changed, the Release was not read, or it names another release.
+ */
+export function laterState(m: MemberView): '' | 'running' | 'applied' {
+  const r = m.record;
+
+  if (r.state !== 'failed' || !UPGRADE_FAILURE_REASONS.includes(r.reason || '') || !m.release) {
+    return '';
+  }
+  const target = parseManifestRef(r.target) as ReleaseRef;
+
+  if (!target || !namesTarget(m.release, target)) {
+    return '';
+  }
+  const state = upgradeState(m.release);
+
+  if (state === 'applied') {
+    return 'applied';
+  }
+
+  return state === 'inProgress' || state === 'pending' ? 'running' : '';
+}
+
+/**
+ * C72 (L75 observation 2): the phase a row shows. While the page's Stop is being written, a member that waits shows
+ * 'stopping' at once, not after the reads and writes of Stop (L75: 18.6 s with slow Release reads).
+ */
+export function shownPhase(st: MemberStatus, stopping: boolean): MemberPhase | 'stopping' {
+  return stopping && st.phase === 'queued' ? 'stopping' : st.phase;
+}
+
 /** Stop the batch: every member that has not started is stopped. Started ones go on (the Lifecycle Manager finishes them). */
 export function stopPlan(members: MemberView[], now: number): StepPlan['persist'] {
   const at = new Date(now).toISOString();
@@ -478,13 +517,21 @@ export function stopPlan(members: MemberView[], now: number): StepPlan['persist'
 
 // ---- The step, with its reads and writes ----
 
+export interface ReadOptions {
+  /** Read each member's Release too (default true) */
+  releases?: boolean;
+}
+
 /** What the step needs from the page (the page talks to Rancher; the tests give a simulation). */
 export interface BatchIO {
   now(): number;
   /** Who this page is, for the lease */
   owner: string;
-  /** The members of the batch as they are now: each Cluster's records and its Release */
-  read(): Promise<MemberView[]>;
+  /**
+   * The members of the batch as they are now: each Cluster's records and its Release. With `releases: false` the
+   * Releases are not read (each member's `release` is then undefined): Stop needs only the records (C72).
+   */
+  read(opts?: ReadOptions): Promise<MemberView[]>;
   /** Rewrite a member's record if its text is still `raw` (JSON patch with a test); false when it changed in between */
   swapRecord(key: string, raw: string, next: BatchRecord): Promise<boolean>;
   /** Rewrite the lease annotation of a member if its text is still `raw`; false when it changed in between */
@@ -598,7 +645,11 @@ export async function advance(io: BatchIO): Promise<StepResult> {
 
 /** Stop a batch: the members not started are recorded as stopped. Returns the members stopped. */
 export async function stopBatch(io: BatchIO): Promise<string[]> {
-  const members = await io.read();
+  // C72: only the records are read again, not the Releases. stopPlan stops the members that are queued, which the
+  // record alone says, and the tested patch needs the record's text as it is now (another page may have started a
+  // member since this list was read). The Release of a member plays no part in it, and reading it went through the
+  // cluster (L75: Stop waited 18.6 s for a slow Release read before it wrote).
+  const members = await io.read({ releases: false });
   const done: string[] = [];
 
   for (const p of stopPlan(members, io.now())) {
